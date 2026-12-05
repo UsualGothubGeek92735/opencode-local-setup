@@ -226,4 +226,7 @@ provide the same macOS/Windows runner labels as GitHub-hosted runners.
 - Added automatic GitHub Releases on every successful push to `main`, with all
   binaries and SHA-256 checksums attached.
 - Added a GitLab CI fallback pipeline.
+- Raised local generation and shell timeouts to 4 hours, and kept the Ollama model
+  loaded (`OLLAMA_KEEP_ALIVE=-1`) so slow 1.5B-class models do not time out or
+  reload between steps.
 - Added this README and its Updates section.

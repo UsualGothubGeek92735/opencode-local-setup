@@ -893,8 +893,8 @@ def provider_config(backend, model, ctx, out_tokens):
         }
     options = {"baseURL": backend_url(backend, "/v1")}
     if backend["id"] == "ollama":
-        options.update({"headerTimeout": 1800000, "chunkTimeout": 1800000,
-                        "timeout": 1800000})
+        options.update({"headerTimeout": 14400000, "chunkTimeout": 14400000,
+                        "timeout": 14400000})
     if backend.get("api_key"):
         options["apiKey"] = backend["api_key"]
     return backend["id"], {
@@ -922,7 +922,7 @@ def _run_tool_cmd(model, cmd):
                 "executed": False, "output": "exec error: %s" % exc}
 
 
-def openai_tool_test(backend, model, timeout=900):
+def openai_tool_test(backend, model, timeout=3600):
     base = backend.get("api_url") or ""
     if not base and backend.get("url"):
         base = backend_url(backend, "/v1")
@@ -1092,7 +1092,7 @@ def _tuning_env(ctx):
     return {
         "OLLAMA_HOST": "127.0.0.1:11434",
         "OLLAMA_CONTEXT_LENGTH": str(ctx),
-        "OLLAMA_KEEP_ALIVE": "10m",
+        "OLLAMA_KEEP_ALIVE": "-1",
         "OLLAMA_NUM_PARALLEL": "1",
         "OLLAMA_MAX_LOADED_MODELS": "1",
         "OLLAMA_FLASH_ATTENTION": "1",
@@ -1199,7 +1199,7 @@ PLUGIN_TEMPLATE = r'''import { exec } from "node:child_process"
 import { tool } from "__TOOL_PATH__"
 
 const MAX_OUTPUT = 8000
-const TIMEOUT_MS = 1800000
+const TIMEOUT_MS = 14400000
 
 const LOCAL_PROMPT = "__LOCAL_PROMPT__"
 
@@ -1390,7 +1390,7 @@ SAFE_CMD = re.compile(
 )
 
 
-def tool_test(model, timeout=900):
+def tool_test(model, timeout=3600):
     last = "no attempt"
     for _attempt in range(3):
         body = {
