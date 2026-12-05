@@ -1,0 +1,57 @@
+stages:
+  - build
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+build:linux:
+  stage: build
+  tags:
+    - saas-linux-small-amd64
+  image: python:3.12-slim
+  script:
+    - python -m venv .venv
+    - .venv/bin/python -m pip install --upgrade pip pyinstaller
+    - .venv/bin/pyinstaller --onefile --name opencode-local-setup opencode-local-setup.py
+    - chmod +x dist/opencode-local-setup
+    - tar -czf opencode-local-setup-linux-x86_64.tar.gz -C dist opencode-local-setup
+    - sha256sum opencode-local-setup-linux-x86_64.tar.gz > opencode-local-setup-linux-x86_64.sha256
+  artifacts:
+    paths:
+      - opencode-local-setup-linux-x86_64.tar.gz
+      - opencode-local-setup-linux-x86_64.sha256
+
+build:macos:
+  stage: build
+  tags:
+    - saas-macos-medium-m1
+  image: macos-27-xcode-27
+  script:
+    - if ! command -v python3 >/dev/null 2>&1; then brew install python@3.12; fi
+    - python3 -m venv .venv
+    - .venv/bin/python -m pip install --upgrade pip pyinstaller
+    - .venv/bin/pyinstaller --onefile --name opencode-local-setup opencode-local-setup.py
+    - chmod +x dist/opencode-local-setup
+    - tar -czf opencode-local-setup-macos-arm64.tar.gz -C dist opencode-local-setup
+    - shasum -a 256 opencode-local-setup-macos-arm64.tar.gz > opencode-local-setup-macos-arm64.sha256
+  artifacts:
+    paths:
+      - opencode-local-setup-macos-arm64.tar.gz
+      - opencode-local-setup-macos-arm64.sha256
+
+build:windows:
+  stage: build
+  tags:
+    - saas-windows-medium-amd64
+  script:
+    - python -m venv .venv
+    - .venv\Scripts\python.exe -m pip install --upgrade pip pyinstaller
+    - .venv\Scripts\pyinstaller.exe --onefile --name opencode-local-setup opencode-local-setup.py
+    - Compress-Archive -Path dist\opencode-local-setup.exe -DestinationPath opencode-local-setup-windows-x86_64.zip
+    - (Get-FileHash opencode-local-setup-windows-x86_64.zip -Algorithm SHA256).Hash | Out-File opencode-local-setup-windows-x86_64.sha256
+  artifacts:
+    paths:
+      - opencode-local-setup-windows-x86_64.zip
+      - opencode-local-setup-windows-x86_64.sha256

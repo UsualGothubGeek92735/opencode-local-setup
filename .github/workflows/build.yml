@@ -1,0 +1,58 @@
+name: build-executables
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-13, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build
+        run: pyinstaller --onefile --name opencode-local-setup opencode-local-setup.py
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x dist/opencode-local-setup
+          OUT="opencode-local-setup-${RUNNER_OS}-${RUNNER_ARCH}"
+          tar -czf "${OUT}.tar.gz" -C dist opencode-local-setup
+          shasum -a 256 "${OUT}.tar.gz" > "${OUT}.sha256"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $out = "opencode-local-setup-Windows-$env:RUNNER_ARCH"
+          Compress-Archive -Path dist/opencode-local-setup.exe -DestinationPath "$out.zip"
+          (Get-FileHash "$out.zip" -Algorithm SHA256).Hash | Out-File "$out.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-local-setup-${{ matrix.os }}
+          path: |
+            opencode-local-setup-*.tar.gz
+            opencode-local-setup-*.zip
+            opencode-local-setup-*.sha256
+          if-no-files-found: error

@@ -1,0 +1,1672 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+opencode-local-setup.py
+=======================
+One-shot setup that makes OpenCode work with *any supported AI*: fully local
+runtimes (Ollama, llama.cpp, LM Studio, vLLM, LocalAI, Jan, ...) or cloud
+providers (OpenAI, Anthropic, Google, Groq, OpenRouter, DeepSeek, ...).
+
+What it does
+------------
+  1. Detect hardware (CPU, cores, RAM, swap, disk, GPU/acceleration)
+  2. Judge whether this CPU/GPU is actually good for local LLMs
+  3. Detect the best available AI backend (or use --backend NAME)
+  4. Install/start a local runtime and pick a tool-calling model that fits RAM
+  5. Tune Ollama for low-memory CPUs (context, KV cache, single slot)
+  6. Write an OpenCode config (+ a `run` plugin for local backends) so the agent
+     can execute real shell commands (apt, dd, mkfs, image writers, ...)
+  7. Self-test: prove the model emits a real tool call and runs a command
+  8. Optionally clean safe caches and prune models that do not fit
+
+Local backends cost nothing and stay private; cloud backends are fast but use
+API tokens. Automatic selection prefers a working local runtime, then a cloud
+key that is present in the environment (disable with --local-only).
+
+Usage
+-----
+  python3 opencode-local-setup.py                 # auto-detect + full setup
+  python3 opencode-local-setup.py --list-backends # show every supported AI
+  python3 opencode-local-setup.py --backend lmstudio
+  python3 opencode-local-setup.py --backend openai --model gpt-4o-mini
+  python3 opencode-local-setup.py --dry-run
+  python3 opencode-local-setup.py --model qwen2.5:1.5b
+  python3 opencode-local-setup.py --clean --prune --yes
+
+Options
+-------
+  --backend NAME   force a backend (see --list-backends)
+  --list-backends  list supported local runtimes + cloud providers and exit
+  --local-only     never auto-select a cloud provider
+  --model TAG      force a specific model (Ollama tag, GGUF name, or API id)
+  --context N      override context length
+  --output N       override max output tokens
+  --clean          remove known-safe caches + vacuum apt/journal
+  --prune          remove installed Ollama models other than the chosen one
+  --no-test        skip the live tool-calling self-test
+  --no-fallback    do not try alternate Ollama models if tools fail
+  --dry-run        print actions, change nothing
+  -y, --yes        assume yes for prompts
+
+Exit codes: 0 success, 1 failure.
+"""
+
+import argparse
+import glob
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+HOME = os.path.expanduser("~")
+CONFIG_DIR = os.path.join(HOME, ".config", "opencode")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "opencode.jsonc")
+PLUGIN_FILE = os.path.join(CONFIG_DIR, "plugin", "local-run.js")
+OLLAMA_URL = "http://127.0.0.1:11434"
+
+# ---------------------------------------------------------------------------
+# pretty output
+# ---------------------------------------------------------------------------
+
+USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+_CODES = {"red": "31", "green": "32", "yellow": "33", "blue": "34",
+          "magenta": "35", "cyan": "36", "bold": "1", "dim": "2"}
+
+
+def col(text, name):
+    if not USE_COLOR:
+        return text
+    return "\033[%sm%s\033[0m" % (_CODES.get(name, "0"), text)
+
+
+def info(msg):
+    print("%s %s" % (col("::", "cyan"), msg))
+
+
+def ok(msg):
+    print("%s %s" % (col("OK", "green"), msg))
+
+
+def warn(msg):
+    print("%s %s" % (col("!!", "yellow"), msg))
+
+
+def fail(msg):
+    print("%s %s" % (col("XX", "red"), msg))
+
+
+def step(num, title):
+    line = " %s. %s " % (num, title)
+    print()
+    print(col(line.ljust(66, "-"), "bold"))
+
+
+def banner():
+    print(col("+==================================================================+", "cyan"))
+    print(col("|  OpenCode  ->  any supported AI (local or cloud)                  |", "cyan"))
+    print(col("|  detect / install / pick model / tune / configure / prove it acts |", "cyan"))
+    print(col("+==================================================================+", "cyan"))
+
+
+# ---------------------------------------------------------------------------
+# shell / filesystem helpers
+# ---------------------------------------------------------------------------
+
+def read_file(path, default=""):
+    try:
+        with open(path, "r", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return default
+
+
+def run(cmd, timeout=120, capture=True, check=False):
+    try:
+        return subprocess.run(
+            cmd, shell=True, text=True, timeout=timeout, check=check,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None,
+        )
+    except Exception as exc:  # noqa: BLE001 - report, never crash the script
+        return subprocess.CompletedProcess(cmd, 1, "", str(exc))
+
+
+def human_bytes(n):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return "%.1f %s" % (n, unit)
+        n /= 1024.0
+    return "%d B" % n
+
+
+def dir_size(path):
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+# ---------------------------------------------------------------------------
+# hardware detection
+# ---------------------------------------------------------------------------
+
+def cpu_name():
+    for line in read_file("/proc/cpuinfo").splitlines():
+        if line.lower().startswith("model name"):
+            return line.split(":", 1)[1].strip()
+    return platform.processor() or "unknown CPU"
+
+
+def meminfo():
+    data = {}
+    for line in read_file("/proc/meminfo").splitlines():
+        key, _, val = line.partition(":")
+        parts = val.strip().split()
+        if parts:
+            try:
+                data[key] = int(parts[0])  # KiB
+            except ValueError:
+                data[key] = 0
+    return data
+
+
+def detect_gpu():
+    """Detect GPU vendor/name, compute backend and usable VRAM."""
+    gpu = {"name": "none detected", "vendor": "none", "accel": "none",
+           "vram_mib": 0, "usable": False, "note": ""}
+    out = run("lspci 2>/dev/null").stdout
+    lines = [ln for ln in out.splitlines()
+             if re.search(r"vga|3d|display", ln, re.I)]
+    if lines:
+        gpu["name"] = lines[0].split(": ", 1)[-1].strip()
+    low = gpu["name"].lower()
+    if "nvidia" in low:
+        gpu["vendor"] = "nvidia"
+    elif re.search(r"amd|ati|radeon", low):
+        gpu["vendor"] = "amd"
+    elif "intel" in low:
+        gpu["vendor"] = "intel"
+
+    # NVIDIA: a real driver answers nvidia-smi and gives VRAM
+    if shutil.which("nvidia-smi"):
+        q = run("nvidia-smi --query-gpu=name,memory.total "
+                "--format=csv,noheader,nounits 2>/dev/null").stdout.strip()
+        if q:
+            parts = [p.strip() for p in q.splitlines()[0].split(",")]
+            gpu.update(vendor="nvidia", accel="CUDA")
+            if parts:
+                gpu["name"] = parts[0]
+            if len(parts) > 1:
+                try:
+                    gpu["vram_mib"] = int(float(parts[1]))
+                except ValueError:
+                    pass
+            gpu["usable"] = gpu["vram_mib"] >= 512
+            return gpu
+
+    # Apple Silicon: unified memory + Metal
+    if sys.platform == "darwin":
+        gpu.update(vendor="apple", accel="Metal", usable=True,
+                   vram_mib=meminfo().get("MemTotal", 0) // 1024)
+        return gpu
+
+    # AMD / Intel VRAM from sysfs
+    for card in glob.glob("/sys/class/drm/card*/device/mem_info_vram_total"):
+        try:
+            vram = int(read_file(card).strip()) // (1024 * 1024)
+        except ValueError:
+            continue
+        if vram > 0:
+            gpu["vram_mib"] = vram
+            if gpu["vendor"] == "amd":
+                rocm = os.path.isdir("/opt/rocm") or shutil.which("rocm-smi")
+                gpu["accel"] = "ROCm" if rocm else "GPU (no ROCm)"
+                gpu["usable"] = gpu["accel"] == "ROCm"
+            elif gpu["vendor"] == "intel":
+                gpu["accel"] = "oneAPI/Vulkan"
+                gpu["usable"] = False
+            break
+
+    if re.search(r"virtio|red hat|vmware|virtualbox|qxl|virgl|device 107f", low) \
+            and gpu["accel"] == "none":
+        gpu["accel"] = "none (virtualized GPU)"
+        gpu["note"] = "GPU is virtualized; Ollama will run on the CPU"
+    elif gpu["accel"] == "none":
+        gpu["note"] = "no GPU compute backend detected; Ollama will run on the CPU"
+    elif gpu["vendor"] == "intel":
+        gpu["note"] = "integrated GPU: Ollama uses the CPU unless Vulkan/oneAPI is set up"
+    return gpu
+
+
+def cpu_details():
+    """Return CPU flags, SIMD level, clock, and topology."""
+    flags = set()
+    mhz = None
+    physical = None
+    logical = None
+    for line in read_file("/proc/cpuinfo").splitlines():
+        low = line.lower()
+        if low.startswith("flags"):
+            flags.update(line.split(":", 1)[1].split())
+        elif low.startswith("cpu mhz"):
+            try:
+                mhz = float(line.split(":", 1)[1])
+            except ValueError:
+                pass
+        elif low.startswith("cpu cores"):
+            try:
+                physical = int(line.split(":", 1)[1])
+            except ValueError:
+                pass
+        elif low.startswith("siblings"):
+            try:
+                logical = int(line.split(":", 1)[1])
+            except ValueError:
+                pass
+    if mhz is None:
+        for path in glob.glob("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq"):
+            try:
+                mhz = int(read_file(path).strip()) / 1000.0
+            except ValueError:
+                pass
+    if "avx512f" in flags:
+        simd = "AVX-512"
+    elif "avx2" in flags:
+        simd = "AVX2"
+    elif "avx" in flags:
+        simd = "AVX"
+    elif "sse4_2" in flags:
+        simd = "SSE4.2"
+    else:
+        simd = "baseline"
+    return {"flags": flags, "simd": simd,
+            "ghz": round(mhz / 1000.0, 2) if mhz else None,
+            "physical": physical, "logical": logical or os.cpu_count() or 1}
+
+
+def detect_hardware():
+    mem = meminfo()
+    usage = shutil.disk_usage("/")
+    cpu = cpu_details()
+    return {
+        "cpu": cpu_name(),
+        "cores": cpu["logical"],
+        "total_mib": mem.get("MemTotal", 0) // 1024,
+        "avail_mib": mem.get("MemAvailable", 0) // 1024,
+        "swap_total": mem.get("SwapTotal", 0) // 1024,
+        "swap_free": mem.get("SwapFree", 0) // 1024,
+        "disk_total": usage.total,
+        "disk_free": usage.free,
+        "gpu": detect_gpu(),
+        "cpu_details": cpu,
+    }
+
+
+def print_hardware(hw):
+    step(1, "Hardware")
+    gpu = hw["gpu"]
+    cpu = hw["cpu_details"]
+    ghz = ("%s GHz" % cpu["ghz"]) if cpu["ghz"] else "unknown clock"
+    rows = [
+        ("CPU", "%s (%d threads, %s, %s)" % (hw["cpu"], hw["cores"], ghz, cpu["simd"])),
+        ("RAM", "%d MiB total / %d MiB available" % (hw["total_mib"], hw["avail_mib"])),
+        ("Swap", "%d MiB total / %d MiB free" % (hw["swap_total"], hw["swap_free"])),
+        ("Disk /", "%s free of %s" % (human_bytes(hw["disk_free"]), human_bytes(hw["disk_total"]))),
+        ("GPU", "%s [%s]" % (gpu["name"], gpu["accel"])),
+    ]
+    if gpu["vram_mib"]:
+        rows.append(("VRAM", "%d MiB" % gpu["vram_mib"]))
+    width = max(len(k) for k, _ in rows)
+    for key, val in rows:
+        print("   %s : %s" % (col(key.ljust(width), "dim"), val))
+    if gpu.get("note"):
+        print("   %s : %s" % (col("Note".ljust(width), "dim"), col(gpu["note"], "yellow")))
+
+
+# ---------------------------------------------------------------------------
+# model recommendation
+# ---------------------------------------------------------------------------
+
+# (tag, params_billions, approx RAM incl. KV cache MiB, note) small -> large.
+MODEL_LADDER = [
+    ("qwen2.5:0.5b", 0.5, 700,
+     "0.5B instruct - smallest model that still emits real tool calls"),
+    ("qwen2.5:1.5b", 1.5, 1500,
+     "1.5B instruct - better reasoning"),
+    ("qwen2.5-coder:3b", 3.0, 2600,
+     "3B coder - strong tools/code"),
+    ("qwen2.5-coder:7b", 7.0, 5400,
+     "7B coder - needs a real GPU or lots of RAM"),
+    ("qwen2.5-coder:14b", 14.0, 10500,
+     "14B coder - needs a strong GPU / 18 GiB+ RAM"),
+]
+
+SPEED_CLASSES = [
+    (20.0, "EXCELLENT", "green"),
+    (10.0, "GOOD", "green"),
+    (4.0, "USABLE", "cyan"),
+    (1.5, "SLOW", "yellow"),
+    (0.0, "NOT RECOMMENDED", "red"),
+]
+
+
+def classify_speed(tps):
+    for threshold, label, color in SPEED_CLASSES:
+        if tps >= threshold:
+            return label, color
+    return "NOT RECOMMENDED", "red"
+
+
+def classify_ttft(seconds):
+    if seconds <= 8:
+        return "EXCELLENT"
+    if seconds <= 20:
+        return "GOOD"
+    if seconds <= 60:
+        return "USABLE"
+    if seconds <= 180:
+        return "SLOW"
+    return "NOT RECOMMENDED"
+
+
+CLASS_ORDER = ["EXCELLENT", "GOOD", "USABLE", "SLOW", "NOT RECOMMENDED"]
+CLASS_COLOR = {"EXCELLENT": "green", "GOOD": "green", "USABLE": "cyan",
+               "SLOW": "yellow", "NOT RECOMMENDED": "red"}
+
+
+def verdict_for(gen_tps, ttft_s):
+    """Overall verdict = the worse of generation speed and time-to-first-token."""
+    labels = [classify_speed(gen_tps)[0], classify_ttft(ttft_s)]
+    label = max(labels, key=CLASS_ORDER.index)
+    return label, CLASS_COLOR[label]
+
+
+def estimate_speed(hw, params_b):
+    """Rough (generation, prompt-processing) tokens/sec on this hardware."""
+    cpu = hw["cpu_details"]
+    ghz = cpu["ghz"] or 1.8
+    cores = min(hw["cores"] or 1, 32)
+    simd_mult = {"AVX-512": 1.7, "AVX2": 1.35, "AVX": 1.1,
+                 "SSE4.2": 0.8, "baseline": 0.65}.get(cpu["simd"], 0.65)
+    base = (cores * ghz * simd_mult) / (params_b * 0.5 + 0.18) * 0.42
+
+    gpu = hw["gpu"]
+    if gpu["usable"]:
+        gpu_tps = 40.0 / (params_b * 0.6 + 0.2)
+        needed_mib = params_b * 1.2 * 1024
+        if gpu["vram_mib"] and needed_mib > gpu["vram_mib"]:
+            gpu_tps *= 0.4  # doesn't fully fit in VRAM -> partial offload
+        base = max(base, gpu_tps)
+
+    gen = max(0.05, base)
+    return gen, gen * 3.2
+
+
+def assess_model(hw, tag, params_b, size_mib):
+    reserve = max(1600, int(hw["total_mib"] * 0.25))
+    budget = max(0, hw["total_mib"] - reserve)
+    fits = size_mib <= budget
+    gen, prompt = estimate_speed(hw, params_b)
+    if not fits:
+        gen *= 0.25   # swapping / thrashing penalty
+        prompt *= 0.25
+    ttft = (2000.0 / prompt) if prompt > 0 else 999.0  # ~2000-token agent prompt
+    if not fits:
+        verdict, color = "WON'T FIT", "red"
+    else:
+        verdict, color = verdict_for(gen, ttft)
+    return {"tag": tag, "params_b": params_b, "size_mib": size_mib,
+            "fits": fits, "gen_tps": round(gen, 1), "prompt_tps": round(prompt, 1),
+            "ttft_s": round(ttft, 1), "verdict": verdict, "color": color}
+
+
+def recommend_model(hw):
+    """Largest model that fits RAM *and* is actually usable on this CPU/GPU."""
+    assessed = [assess_model(hw, t, p, s) for t, p, s, _n in MODEL_LADDER]
+    fitting = [a for a in assessed if a["fits"]]
+    usable = [a for a in fitting if a["gen_tps"] >= 1.5]
+    chosen = usable[-1] if usable else (fitting[0] if fitting else assessed[0])
+    reserve = max(1600, int(hw["total_mib"] * 0.25))
+    return chosen, assessed, reserve
+
+
+def print_fitness(hw, assessed, chosen):
+    """Tell the user whether this CPU/GPU is actually good for local LLMs."""
+    step(2, "Is this CPU/GPU good for local LLMs?")
+    for a in assessed:
+        fit = col("fits", "green") if a["fits"] else col("won't fit", "red")
+        mark = col("  <- selected", "bold") if a["tag"] == chosen["tag"] else ""
+        print("   %-20s %-16s %5.1f gen tok/s  ~%4.0fs to first token  [%s]%s" % (
+            a["tag"], col(a["verdict"], a["color"]), a["gen_tps"],
+            a["ttft_s"], fit, mark))
+    print()
+    gpu = hw["gpu"]
+    if gpu["usable"]:
+        print("   %s GPU acceleration: %s (%d MiB VRAM)" % (
+            col("OK", "green"), gpu["accel"], gpu["vram_mib"]))
+    else:
+        print("   %s No usable GPU acceleration (%s) -> running on CPU." % (
+            col("!!", "yellow"), gpu["accel"]))
+    print("   %s Local LLM verdict for this machine: %s" % (
+        col("->", "bold"), col(chosen["verdict"], chosen["color"])))
+    if chosen["verdict"] in ("NOT RECOMMENDED", "SLOW"):
+        warn("This CPU/GPU is weak for local LLMs - expect slow replies.")
+        warn("For fast responses you would need a GPU or a cloud model.")
+    return chosen["verdict"]
+
+
+def recommend_context(total_mib, model_tag):
+    if total_mib < 3500:
+        ctx = 4096
+    elif total_mib < 7000:
+        ctx = 8192
+    elif total_mib < 15000:
+        ctx = 16384
+    else:
+        ctx = 32768
+    # never ask for more than the model can do
+    return min(ctx, 32768)
+
+
+# ---------------------------------------------------------------------------
+# AI backend / provider abstraction
+# ---------------------------------------------------------------------------
+# Any local runtime that speaks the OpenAI-compatible /v1 API is supported by
+# one generic adapter. Ollama has extra install/tune/pull support. Cloud
+# providers are configured through their AI SDK provider package + env key.
+
+LOCAL_BACKENDS = {
+    "ollama": {
+        "label": "Ollama (local CPU/GPU)",
+        "url": OLLAMA_URL,
+        "npm": "@ai-sdk/openai-compatible",
+        "api_key": None,
+        "detect_bins": ["ollama"],
+        "install": "Automatic (official installer)",
+        "start": "systemctl --user start ollama  (or: ollama serve)",
+        "start_cmds": [],
+    },
+    "llamacpp": {
+        "label": "llama.cpp (llama-server)",
+        "url": "http://127.0.0.1:8080",
+        "npm": "@ai-sdk/openai-compatible",
+        "api_key": "none",
+        "detect_bins": ["llama-server"],
+        "install": "Build/install llama.cpp (https://github.com/ggml-org/llama.cpp)",
+        "start": "llama-server -m model.gguf --port 8080 --jinja",
+        "start_cmds": ["llama-server --port 8080 --jinja"],
+    },
+    "lmstudio": {
+        "label": "LM Studio",
+        "url": "http://127.0.0.1:1234",
+        "npm": "@ai-sdk/openai-compatible",
+        "api_key": "none",
+        "detect_bins": ["lms"],
+        "install": "Install LM Studio (https://lmstudio.ai), then load a model",
+        "start": "Open LM Studio -> Developer -> Start Server  (or: lms server start)",
+        "start_cmds": ["lms server start"],
+    },
+    "vllm": {
+        "label": "vLLM",
+        "url": "http://127.0.0.1:8000",
+        "npm": "@ai-sdk/openai-compatible",
+        "api_key": "none",
+        "detect_bins": ["vllm"],
+        "install": "pip install vllm (Linux + CUDA/ROCm recommended)",
+        "start": "python3 -m vllm.entrypoints.openai.api_server --model MODEL",
+        "start_cmds": [],
+    },
+    "localai": {
+        "label": "LocalAI",
+        "url": "http://127.0.0.1:8080",
+        "npm": "@ai-sdk/openai-compatible",
+        "api_key": "none",
+        "detect_bins": ["local-ai", "localai"],
+        "install": "Install LocalAI (https://localai.io)",
+        "start": "local-ai run",
+        "start_cmds": ["local-ai run"],
+    },
+    "jan": {
+        "label": "Jan",
+        "url": "http://127.0.0.1:1337",
+        "npm": "@ai-sdk/openai-compatible",
+        "api_key": "none",
+        "detect_bins": ["jan"],
+        "install": "Install Jan (https://jan.ai) and start its Local API Server",
+        "start": "Open Jan -> Settings -> Local API Server -> Start",
+        "start_cmds": [],
+    },
+    "textgen": {
+        "label": "Text Generation WebUI (oobabooga)",
+        "url": "http://127.0.0.1:5000",
+        "npm": "@ai-sdk/openai-compatible",
+        "api_key": "none",
+        "detect_bins": [],
+        "install": "Install text-generation-webui (https://github.com/oobabooga/text-generation-webui)",
+        "start": "python server.py --api --listen",
+        "start_cmds": [],
+    },
+    "koboldcpp": {
+        "label": "KoboldCpp",
+        "url": "http://127.0.0.1:5001",
+        "npm": "@ai-sdk/openai-compatible",
+        "api_key": "none",
+        "detect_bins": ["koboldcpp"],
+        "install": "Download KoboldCpp (https://github.com/LostRuins/koboldcpp)",
+        "start": "koboldcpp --model model.gguf --port 5001",
+        "start_cmds": [],
+    },
+}
+
+CLOUD_BACKENDS = {
+    "openai": {"label": "OpenAI", "npm": "@ai-sdk/openai",
+               "env": "OPENAI_API_KEY", "model": "gpt-4o-mini",
+               "api_url": "https://api.openai.com/v1", "openai_tools": True},
+    "anthropic": {"label": "Anthropic Claude", "npm": "@ai-sdk/anthropic",
+                  "env": "ANTHROPIC_API_KEY", "model": "claude-3-5-haiku-latest",
+                  "api_url": "https://api.anthropic.com/v1", "openai_tools": False},
+    "google": {"label": "Google Gemini", "npm": "@ai-sdk/google",
+               "env": "GOOGLE_GENERATIVE_AI_API_KEY", "model": "gemini-2.0-flash",
+               "api_url": "", "openai_tools": False},
+    "groq": {"label": "Groq", "npm": "@ai-sdk/groq",
+             "env": "GROQ_API_KEY", "model": "llama-3.3-70b-versatile",
+             "api_url": "https://api.groq.com/openai/v1", "openai_tools": True},
+    "openrouter": {"label": "OpenRouter", "npm": "@openrouter/ai-sdk-provider",
+                   "env": "OPENROUTER_API_KEY", "model": "openai/gpt-4o-mini",
+                   "api_url": "https://openrouter.ai/api/v1", "openai_tools": True},
+    "deepseek": {"label": "DeepSeek", "npm": "@ai-sdk/deepseek",
+                 "env": "DEEPSEEK_API_KEY", "model": "deepseek-chat",
+                 "api_url": "https://api.deepseek.com/v1", "openai_tools": True},
+    "mistral": {"label": "Mistral AI", "npm": "@ai-sdk/mistral",
+                "env": "MISTRAL_API_KEY", "model": "mistral-small-latest",
+                "api_url": "https://api.mistral.ai/v1", "openai_tools": True},
+    "xai": {"label": "xAI Grok", "npm": "@ai-sdk/xai",
+            "env": "XAI_API_KEY", "model": "grok-2-latest",
+            "api_url": "https://api.x.ai/v1", "openai_tools": True},
+    "cerebras": {"label": "Cerebras", "npm": "@ai-sdk/cerebras",
+                 "env": "CEREBRAS_API_KEY", "model": "llama-3.3-70b",
+                 "api_url": "https://api.cerebras.ai/v1", "openai_tools": True},
+    "togetherai": {"label": "Together AI", "npm": "@ai-sdk/togetherai",
+                   "env": "TOGETHERAI_API_KEY",
+                   "model": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+                   "api_url": "https://api.together.xyz/v1", "openai_tools": True},
+}
+
+LOCAL_ORDER = ["ollama", "lmstudio", "llamacpp", "localai", "jan",
+               "vllm", "koboldcpp", "textgen"]
+
+
+def all_backends():
+    out = {}
+    for bid, cfg in LOCAL_BACKENDS.items():
+        d = dict(cfg)
+        d.update(id=bid, kind="local")
+        out[bid] = d
+    for bid, cfg in CLOUD_BACKENDS.items():
+        d = dict(cfg)
+        d.update(id=bid, kind="cloud", url=None,
+                 api_key=os.environ.get(cfg.get("env") or "", None))
+        out[bid] = d
+    return out
+
+
+def http_json(url, payload=None, timeout=5, headers=None):
+    hdr = {"Content-Type": "application/json"}
+    if headers:
+        hdr.update(headers)
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=hdr)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.load(resp)
+
+
+def openai_headers(backend):
+    key = backend.get("api_key")
+    if key and key != "none":
+        return {"Authorization": "Bearer " + key}
+    return {}
+
+
+def backend_url(backend, path):
+    base = (backend.get("url") or "").rstrip("/")
+    return base + path
+
+
+def backend_reachable(backend, timeout=3):
+    if not backend.get("url"):
+        return False
+    try:
+        if backend["id"] == "ollama":
+            http_json(backend_url(backend, "/api/version"), timeout=timeout)
+        else:
+            http_json(backend_url(backend, "/v1/models"),
+                      timeout=timeout, headers=openai_headers(backend))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def backend_detected(backend):
+    if backend["kind"] == "cloud":
+        return bool(os.environ.get(backend.get("env") or "", ""))
+    if backend["id"] == "ollama":
+        return bool(shutil.which("ollama")) or backend_reachable(backend)
+    if backend_reachable(backend):
+        return True
+    return any(shutil.which(b) for b in backend.get("detect_bins") or [])
+
+
+def backend_models(backend):
+    if backend["id"] == "ollama":
+        return installed_models()
+    try:
+        data = http_json(backend_url(backend, "/v1/models"),
+                         timeout=10, headers=openai_headers(backend))
+        return {m.get("id") for m in data.get("data", []) if m.get("id")}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def params_from_name(name):
+    """Guess parameter count (billions) from a model id like 'qwen2.5-7b-instruct'."""
+    m = re.search(r'(\d+(?:\.\d+)?)\s*[bB](?![a-zA-Z])', name)
+    return float(m.group(1)) if m else None
+
+
+def pick_unknown_model(models):
+    """No size in the name: prefer instruct/chat/coder models, avoid embeddings."""
+    def score(mid):
+        low = mid.lower()
+        pen = 0
+        if "embed" in low or "rerank" in low or "bge" in low:
+            pen += 100
+        if any(k in low for k in ("instruct", "chat", "coder", "-it", "_it")):
+            pen -= 5
+        if any(k in low for k in ("qwen", "llama", "mistral", "gemma", "phi")):
+            pen -= 2
+        return (pen, len(mid), mid)
+    return sorted(models, key=score)[0] if models else None
+
+
+def choose_best_model(backend, hw, args):
+    """Pick the best model for THIS hardware (script decides, not the user)."""
+    if args.model:
+        return args.model
+    if backend["kind"] == "cloud":
+        return backend.get("model")
+    if backend["id"] == "ollama":
+        return recommend_model(hw)[0]["tag"]
+    models = sorted(backend_models(backend))
+    if not models:
+        return None
+    sized = []
+    for mid in models:
+        params = params_from_name(mid)
+        if params:
+            sized.append(assess_model(hw, mid, params, int(params * 1200)))
+    if sized:
+        sized.sort(key=lambda a: a["params_b"])
+        fitting = [a for a in sized if a["fits"]]
+        usable = [a for a in fitting if a["gen_tps"] >= 1.5]
+        chosen = usable[-1] if usable else (fitting[0] if fitting else sized[0])
+        return chosen["tag"]
+    return pick_unknown_model(models)
+
+
+def wait_backend(backend, seconds=20):
+    for _ in range(seconds):
+        if backend_reachable(backend):
+            return True
+        time.sleep(1)
+    return False
+
+
+def choose_backend(args):
+    backends = all_backends()
+    if getattr(args, "backend", None):
+        b = backends.get(args.backend)
+        if not b:
+            fail("Unknown backend %r. Run with --list-backends." % args.backend)
+            return None
+        return b
+    # 1) a local server that is already answering
+    for bid in LOCAL_ORDER:
+        b = backends.get(bid)
+        if b and backend_reachable(b):
+            return b
+    # 2) a local runtime that is installed
+    for bid in LOCAL_ORDER:
+        b = backends.get(bid)
+        if b and backend_detected(b):
+            return b
+    # 3) a cloud provider whose key is in the environment
+    if not getattr(args, "local_only", False):
+        for b in backends.values():
+            if b["kind"] == "cloud" and backend_detected(b):
+                return b
+    # 4) default: Ollama (install it)
+    return backends["ollama"]
+
+
+def ensure_backend(backend, args):
+    step(3, "Provider: %s" % backend["label"])
+    if backend["kind"] == "cloud":
+        env = backend.get("env")
+        if not os.environ.get(env or ""):
+            fail("%s needs %s in the environment." % (backend["label"], env))
+            print("   export %s=...   then re-run, or pass --backend NAME" % env)
+            return False
+        ok("%s key found in %s" % (backend["label"], env))
+        return True
+    if backend["id"] == "ollama":
+        if not ensure_ollama(args):
+            return False
+        if backend_reachable(backend):
+            ok("Ollama server is responding")
+            return True
+        if args.dry_run:
+            warn("Ollama server is not running (dry-run: would start it)")
+            return True
+        return ensure_running(args)
+    if backend_reachable(backend):
+        ok("%s server is responding at %s" % (backend["label"], backend["url"]))
+        return True
+    if args.dry_run:
+        warn("%s is not running (dry-run: would try to start it)" % backend["label"])
+        return True
+    for cmd in backend.get("start_cmds") or []:
+        if shutil.which(cmd.split()[0]):
+            info("Trying: %s" % cmd)
+            subprocess.Popen(cmd, shell=True, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+            if wait_backend(backend, 25):
+                ok("%s started" % backend["label"])
+                return True
+    fail("%s is not running." % backend["label"])
+    info("Install: %s" % backend.get("install", "see project docs"))
+    info("Start  : %s" % backend.get("start", ""))
+    return False
+
+
+def list_backends():
+    backends = all_backends()
+    print(col("Supported AI backends / providers", "bold"))
+    print("\n%s" % col("Local - free, private, limited by this CPU/GPU:", "cyan"))
+    for bid in LOCAL_ORDER:
+        b = backends[bid]
+        status = col("ready", "green") if backend_detected(b) else col("not detected", "dim")
+        print("   %-11s %-36s [%s]" % (bid, b["label"], status))
+    print("\n%s" % col("Cloud - fast, uses API tokens/credits:", "cyan"))
+    for bid, b in backends.items():
+        if b["kind"] != "cloud":
+            continue
+        status = col("key set", "green") if backend_detected(b) else col("no key", "dim")
+        print("   %-11s %-36s [%s]  env=%s" % (bid, b["label"], status, b.get("env")))
+    print("\nUse: --backend NAME   (default: auto-detect a local runtime, then Ollama)")
+
+
+def print_generic_fitness(hw, backend):
+    step(2, "Is this CPU/GPU good for local LLMs?")
+    gen, prompt = estimate_speed(hw, 0.5)  # best case: smallest useful model
+    ttft = (2000.0 / prompt) if prompt > 0 else 999.0
+    verdict, color = verdict_for(gen, ttft)
+    gpu = hw["gpu"]
+    if gpu["usable"]:
+        print("   %s GPU acceleration: %s (%d MiB VRAM)" % (
+            col("OK", "green"), gpu["accel"], gpu["vram_mib"]))
+    else:
+        print("   %s No usable GPU acceleration (%s) -> running on CPU." % (
+            col("!!", "yellow"), gpu["accel"]))
+    print("   %s %s manages its own models; best case is a ~0.5B model "
+          "(larger = slower)." % (col("::", "cyan"), backend["label"]))
+    print("   %s Local LLM verdict for this machine: %s" % (
+        col("->", "bold"), col(verdict, color)))
+    if verdict in ("NOT RECOMMENDED", "SLOW"):
+        warn("This CPU/GPU is weak for local LLMs - expect slow replies.")
+        warn("For fast responses use a smaller model, a GPU, or --backend <cloud>.")
+    return verdict
+
+
+def print_cloud_note(backend):
+    step(2, "Where does the AI run?")
+    print("   %s %s" % (col("Provider:", "dim"), backend["label"]))
+    print("   %s %s servers (this CPU/GPU is not the bottleneck)" % (
+        col("Runs on :", "dim"), backend["label"]))
+    warn("Cloud models use API tokens/credits. Local backends are free but slow.")
+
+
+def provider_config(backend, model, ctx, out_tokens):
+    if backend["kind"] == "cloud":
+        return backend["id"], {
+            "npm": backend["npm"],
+            "name": backend["label"],
+            "options": {"apiKey": "{env:%s}" % backend["env"]},
+            "models": {model: {"name": model, "tool_call": True}},
+        }
+    options = {"baseURL": backend_url(backend, "/v1")}
+    if backend["id"] == "ollama":
+        options.update({"headerTimeout": 1800000, "chunkTimeout": 1800000,
+                        "timeout": 1800000})
+    if backend.get("api_key"):
+        options["apiKey"] = backend["api_key"]
+    return backend["id"], {
+        "npm": backend["npm"],
+        "name": backend["label"],
+        "options": options,
+        "models": {model: {"name": "%s (%s, tools)" % (model, backend["kind"]),
+                           "tool_call": True,
+                           "limit": {"context": ctx, "output": out_tokens}}},
+    }
+
+
+def _run_tool_cmd(model, cmd):
+    if not SAFE_CMD.match(cmd.strip()):
+        return {"ok": True, "model": model, "cmd": cmd, "executed": False,
+                "output": "(not executed: outside self-test allowlist)"}
+    try:
+        res = subprocess.run(cmd, shell=True, text=True,
+                             capture_output=True, timeout=30)
+        out = (res.stdout + res.stderr).strip()[:400]
+        return {"ok": True, "model": model, "cmd": cmd,
+                "executed": True, "code": res.returncode, "output": out}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": True, "model": model, "cmd": cmd,
+                "executed": False, "output": "exec error: %s" % exc}
+
+
+def openai_tool_test(backend, model, timeout=900):
+    base = backend.get("api_url") or ""
+    if not base and backend.get("url"):
+        base = backend_url(backend, "/v1")
+    headers = openai_headers(backend)
+    headers["Content-Type"] = "application/json"
+    last = "no attempt"
+    for _attempt in range(3):
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content":
+                    "You are an agent controlling this computer. You MUST respond by "
+                    "calling the run tool with a cmd. Do not write code blocks or prose."},
+                {"role": "user", "content": "Run the command: uname -a"},
+            ],
+            "tools": TOOL_SCHEMA,
+            "stream": False,
+        }
+        try:
+            req = urllib.request.Request(
+                base.rstrip("/") + "/chat/completions",
+                data=json.dumps(body).encode(), headers=headers)
+            data = json.load(urllib.request.urlopen(req, timeout=timeout))
+        except Exception as exc:  # noqa: BLE001
+            last = "request error: %s" % exc
+            continue
+        msg = ((data.get("choices") or [{}])[0].get("message") or {})
+        calls = msg.get("tool_calls") or []
+        if not calls:
+            last = "model did not emit tool_calls"
+            continue
+        try:
+            fn = calls[0].get("function", {})
+            cargs = fn.get("arguments")
+            if isinstance(cargs, str):
+                cargs = json.loads(cargs)
+            cmd = (cargs or {}).get("cmd")
+        except Exception as exc:  # noqa: BLE001
+            last = "bad tool arguments: %s" % exc
+            continue
+        if not cmd:
+            last = "tool call had an empty cmd"
+            continue
+        return _run_tool_cmd(model, cmd)
+    return {"ok": False, "model": model, "error": last}
+
+
+def report_tool_test(res):
+    if res and res.get("ok"):
+        ok("%s emitted a real tool call: run %r" % (res.get("model"), res.get("cmd")))
+        if res.get("executed"):
+            one_line = (res.get("output") or "").replace("\n", " ")[:200]
+            print("     command output: %s" % col(one_line, "dim"))
+    else:
+        fail("Model did not produce a reliable tool call: %s" % (res or {}).get("error"))
+
+
+# ---------------------------------------------------------------------------
+# Ollama: install / run / models
+# ---------------------------------------------------------------------------
+
+def ensure_ollama(args):
+    if shutil.which("ollama"):
+        ver = run("ollama --version").stdout.strip()
+        ok("Ollama is installed%s" % ((" - " + ver) if ver else ""))
+        return True
+    if args.dry_run:
+        warn("Ollama is NOT installed (dry-run: would install it)")
+        return True
+    info("Ollama is not installed - installing with the official installer ...")
+    if not shutil.which("curl"):
+        fail("curl is required to install Ollama. Install curl and re-run.")
+        return False
+    sudo = "" if os.geteuid() == 0 else "sudo "
+    run("%ssh -c 'curl -fsSL https://ollama.com/install.sh | sh'" % sudo,
+        timeout=900, capture=False)
+    if shutil.which("ollama"):
+        ok("Ollama installed")
+        return True
+    fail("Automatic install failed. Run manually:")
+    print("   curl -fsSL https://ollama.com/install.sh | sh")
+    return False
+
+
+def ollama_up():
+    try:
+        urllib.request.urlopen(OLLAMA_URL + "/api/version", timeout=3)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def wait_ollama(seconds=30):
+    for _ in range(seconds):
+        if ollama_up():
+            return True
+        time.sleep(1)
+    return False
+
+
+def ensure_running(args):
+    if ollama_up():
+        ok("Ollama server is responding")
+        return True
+    if args.dry_run:
+        warn("Ollama server is not running (dry-run: would start it)")
+        return False
+    for cmd in ("systemctl --user start ollama",
+                "sudo systemctl start ollama"):
+        run(cmd)
+        if wait_ollama(15):
+            ok("Started Ollama service")
+            return True
+    warn("Starting `ollama serve` in the background")
+    subprocess.Popen("nohup ollama serve >/tmp/ollama-serve.log 2>&1 &",
+                     shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if wait_ollama(25):
+        ok("Ollama server is responding")
+        return True
+    fail("Could not start Ollama")
+    return False
+
+
+def installed_models():
+    try:
+        data = json.load(urllib.request.urlopen(OLLAMA_URL + "/api/tags", timeout=5))
+        return {m.get("name") for m in data.get("models", []) if m.get("name")}
+    except Exception:  # noqa: BLE001
+        out = run("ollama list").stdout
+        return {ln.split()[0] for ln in out.splitlines()[1:] if ln.strip()}
+
+
+def model_capabilities(model):
+    try:
+        req = urllib.request.Request(
+            OLLAMA_URL + "/api/show",
+            data=json.dumps({"model": model}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        data = json.load(urllib.request.urlopen(req, timeout=20))
+        return data.get("capabilities", []) or []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def ensure_model(model, args):
+    if model in installed_models():
+        ok("Model already installed: %s" % model)
+        return True
+    if args.dry_run:
+        warn("Would pull model: %s" % model)
+        return True
+    info("Pulling %s (this can take a while) ..." % model)
+    run("ollama pull %s" % model, timeout=3600, capture=False)
+    if model in installed_models():
+        ok("Installed %s" % model)
+        return True
+    fail("Failed to pull %s" % model)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Ollama systemd tuning (drop-in, never clobbers the main unit)
+# ---------------------------------------------------------------------------
+
+def _tuning_env(ctx):
+    return {
+        "OLLAMA_HOST": "127.0.0.1:11434",
+        "OLLAMA_CONTEXT_LENGTH": str(ctx),
+        "OLLAMA_KEEP_ALIVE": "10m",
+        "OLLAMA_NUM_PARALLEL": "1",
+        "OLLAMA_MAX_LOADED_MODELS": "1",
+        "OLLAMA_FLASH_ATTENTION": "1",
+        "OLLAMA_KV_CACHE_TYPE": "q8_0",
+    }
+
+
+def configure_service(ctx, args):
+    step(4, "Tuning Ollama service")
+    body = "[Service]\n" + "\n".join(
+        'Environment="%s=%s"' % (k, v) for k, v in _tuning_env(ctx).items()
+    ) + "\n"
+    user_unit = os.path.join(HOME, ".config/systemd/user/ollama.service")
+    if os.path.exists(user_unit):
+        dropin = os.path.join(HOME, ".config/systemd/user/ollama.service.d")
+        if args.dry_run:
+            warn("Dry-run: would write %s/10-tuning.conf" % dropin)
+            return "user"
+        os.makedirs(dropin, exist_ok=True)
+        with open(os.path.join(dropin, "10-tuning.conf"), "w") as fh:
+            fh.write(body)
+        run("systemctl --user daemon-reload")
+        run("systemctl --user restart ollama")
+        ok("Tuned user service (context=%d, q8 KV cache, 1 slot)" % ctx)
+        wait_ollama(30)
+        return "user"
+
+    if run("systemctl list-unit-files ollama.service").stdout.strip().startswith("ollama.service"):
+        if args.dry_run:
+            warn("Dry-run: would write system drop-in")
+            return "system"
+        sudo = "" if os.geteuid() == 0 else "sudo "
+        dropin = "/etc/systemd/system/ollama.service.d"
+        run("%smkdir -p %s" % (sudo, dropin))
+        subprocess.run("%stee %s/10-tuning.conf >/dev/null" % (sudo, dropin),
+                       shell=True, input=body, text=True)
+        run("%ssystemctl daemon-reload" % sudo)
+        run("%ssystemctl restart ollama" % sudo)
+        ok("Tuned system service (context=%d, q8 KV cache, 1 slot)" % ctx)
+        wait_ollama(30)
+        return "system"
+
+    warn("No systemd Ollama service found; could not apply env tuning.")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# JSONC + config helpers
+# ---------------------------------------------------------------------------
+
+def load_jsonc_text(text):
+    """Parse JSON-with-comments without touching strings."""
+    out = []
+    i = 0
+    n = len(text)
+    in_str = False
+    esc = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    cleaned = "".join(out)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        return json.loads(re.sub(r",(\s*[}\]])", r"\1", cleaned))
+
+
+def deep_merge(base, extra):
+    for key, val in extra.items():
+        if key in base and isinstance(base[key], dict) and isinstance(val, dict):
+            deep_merge(base[key], val)
+        else:
+            base[key] = val
+    return base
+
+
+PLUGIN_TEMPLATE = r'''import { exec } from "node:child_process"
+import { tool } from "__TOOL_PATH__"
+
+const MAX_OUTPUT = 8000
+const TIMEOUT_MS = 1800000
+
+const LOCAL_PROMPT = "__LOCAL_PROMPT__"
+
+function blocked(cmd) {
+  return /(^|\s)rm\s+(-[a-z]*\s+)*-[a-z]*r[a-z]*\s+(-[a-z]*\s+)*\/(\s|$)/i.test(cmd)
+    || /:\(\)\s*\{.*\};?\s*:/i.test(cmd)
+}
+
+function execute(cmd, cwd) {
+  return new Promise((resolve) => {
+    exec(cmd, { cwd, shell: "/bin/bash", timeout: TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const out = [stdout, stderr].filter((s) => s && s.length).join("\n").trim()
+      let code = 0
+      if (err) code = typeof err.code === "number" ? err.code : 1
+      const body = out.length > MAX_OUTPUT ? out.slice(0, MAX_OUTPUT) + "\n...[output truncated]" : out
+      resolve(`exit=${code}\n${body}`)
+    })
+  })
+}
+
+export const LocalRunPlugin = async () => ({
+  tool: {
+    run: tool({
+      description:
+        "Run a bash command on this computer and return its output. Use for everything: " +
+        "list (ls), read (cat), write (printf ... > file), edit (sed -i), run programs, " +
+        "install packages (apt), and disk/OS work (dd, mkfs, image writers). " +
+        "Put the full command in cmd. One command per call; read output, then continue.",
+      args: {
+        cmd: tool.schema.string().describe("The full bash command to run"),
+      },
+      async execute(args, context) {
+        const cmd = String(args.cmd ?? "").trim()
+        if (!cmd) return "exit=1\nno command provided"
+        if (blocked(cmd)) return "exit=1\nrefused: catastrophic command blocked (root wipe / fork bomb)"
+        return execute(cmd, context.directory)
+      },
+    }),
+  },
+})
+
+export default LocalRunPlugin
+'''
+
+LOCAL_PROMPT = (
+    "You are a local on-device agent controlling the user's computer. You must act by "
+    "calling the run tool with one field cmd containing a full bash command. Never claim "
+    "you ran something unless you called run. Examples: list files -> run cmd \"ls -la\"; "
+    "read -> run cmd \"cat FILE\"; write -> run cmd \"printf '%s' 'TEXT' > FILE\"; run a "
+    "program -> run cmd \"PROGRAM\"; install packages -> run cmd \"sudo apt-get install -y PKG\"; "
+    "write a disk image -> run cmd \"sudo dd if=IMAGE of=/dev/sdX bs=4M status=progress\". "
+    "Do one command per call, read the output, then decide the next step. Keep answers short. "
+    "You are fully local; no cloud model is involved."
+)
+
+
+def choose_tool_path():
+    options = [
+        os.path.join(HOME, ".opencode/node_modules/@opencode-ai/plugin/dist/tool.js"),
+        os.path.join(CONFIG_DIR, "node_modules/@opencode-ai/plugin/dist/tool.js"),
+    ]
+    for path in options:
+        if os.path.exists(path):
+            return path
+    return options[0]
+
+
+def write_plugin():
+    tool_path = choose_tool_path()
+    js = (PLUGIN_TEMPLATE
+          .replace("__TOOL_PATH__", tool_path)
+          .replace("__LOCAL_PROMPT__", LOCAL_PROMPT.replace('"', '\\"')))
+    os.makedirs(os.path.dirname(PLUGIN_FILE), exist_ok=True)
+    with open(PLUGIN_FILE, "w") as fh:
+        fh.write(js)
+    return "file://" + PLUGIN_FILE
+
+
+def configure_opencode(backend, model, ctx, out_tokens, args):
+    local = backend["kind"] == "local"
+    step(6, "Configuring OpenCode (%s)" % ("local only" if local else backend["label"]))
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    existing = {}
+    if os.path.exists(CONFIG_FILE):
+        try:
+            existing = load_jsonc_text(read_file(CONFIG_FILE))
+        except Exception as exc:  # noqa: BLE001
+            warn("Could not parse existing config (%s); writing a fresh one." % exc)
+            existing = {}
+
+    plugin_url = "file://" + PLUGIN_FILE
+    provider_id, pcfg = provider_config(backend, model, ctx, out_tokens)
+    provider_model = provider_id + "/" + model
+    desired = {
+        "model": provider_model,
+        "small_model": provider_model,
+        "default_agent": "local" if local else "build",
+        "autoupdate": False,
+        "share": "disabled",
+        "lsp": False,
+        "formatter": False,
+        "tool_output": {"max_lines": 100, "max_bytes": 4096},
+        "experimental": {"location_idle_timeout": False},
+        "provider": {provider_id: pcfg},
+        "agent": {
+            "title": {"disable": True},
+            "summary": {"disable": True},
+            "build": {"model": provider_model},
+            "plan": {"model": provider_model},
+        },
+    }
+    if local:
+        desired["agent"]["local"] = {
+            "description": "Fully local on-device agent (%s) with real shell access"
+                           % backend["label"],
+            "mode": "primary",
+            "model": provider_model,
+            "temperature": 0,
+            "prompt": LOCAL_PROMPT,
+            "tools": {
+                "bash": True, "read": True, "write": True, "edit": True,
+                "grep": True, "glob": True, "list": True,
+                "webfetch": False, "websearch": False, "task": False,
+                "todowrite": False, "lsp": False, "skill": False,
+                "question": False,
+            },
+            "permission": {"edit": "allow"},
+        }
+
+    merged = deep_merge(existing, desired)
+    # Keep only the chosen model in this provider (no stale entries).
+    merged.setdefault("provider", {}).setdefault(provider_id, {})["models"] = pcfg["models"]
+    if not local:
+        merged.get("agent", {}).pop("local", None)
+
+    # Register our run plugin for local backends; remove it for cloud ones.
+    plugins = merged.get("plugin")
+    if not isinstance(plugins, list):
+        plugins = []
+    if local:
+        if plugin_url not in plugins:
+            plugins.append(plugin_url)
+    else:
+        plugins = [p for p in plugins if p != plugin_url]
+    if plugins:
+        merged["plugin"] = plugins
+    else:
+        merged.pop("plugin", None)
+
+    if args.dry_run:
+        warn("Dry-run: would write %s and %s" % (CONFIG_FILE, PLUGIN_FILE))
+        return
+
+    if os.path.exists(CONFIG_FILE):
+        backup = CONFIG_FILE + ".bak." + time.strftime("%Y%m%d-%H%M%S")
+        shutil.copy2(CONFIG_FILE, backup)
+        ok("Backed up old config -> %s" % os.path.basename(backup))
+
+    if local:
+        write_plugin()
+        ok("Wrote run plugin -> %s" % PLUGIN_FILE)
+    with open(CONFIG_FILE, "w") as fh:
+        json.dump(merged, fh, indent=2)
+        fh.write("\n")
+    json.load(open(CONFIG_FILE))  # validate
+    ok("Wrote valid config -> %s" % CONFIG_FILE)
+
+
+# ---------------------------------------------------------------------------
+# self-test: can the local model actually act on this system?
+# ---------------------------------------------------------------------------
+
+TOOL_SCHEMA = [{
+    "type": "function",
+    "function": {
+        "name": "run",
+        "description": "Run a bash command on this computer.",
+        "parameters": {
+            "type": "object",
+            "properties": {"cmd": {"type": "string", "description": "full bash command"}},
+            "required": ["cmd"],
+        },
+    },
+}]
+
+SAFE_CMD = re.compile(
+    r"^(uname|pwd|ls|echo|printf|cat|whoami|id|date|true|uptime|df|free|hostname)\b"
+)
+
+
+def tool_test(model, timeout=900):
+    last = "no attempt"
+    for _attempt in range(3):
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content":
+                    "You are an agent controlling this computer. You MUST respond by "
+                    "calling the run tool with a cmd. Do not write code blocks or prose."},
+                {"role": "user", "content": "Run the command: uname -a"},
+            ],
+            "tools": TOOL_SCHEMA,
+            "stream": False,
+        }
+        try:
+            req = urllib.request.Request(
+                OLLAMA_URL + "/api/chat",
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            data = json.load(urllib.request.urlopen(req, timeout=timeout))
+        except Exception as exc:  # noqa: BLE001
+            last = "request error: %s" % exc
+            continue
+        msg = data.get("message", {}) or {}
+        calls = msg.get("tool_calls") or []
+        if not calls:
+            last = "model did not emit a tool_calls entry"
+            continue
+        try:
+            fn = calls[0].get("function", {})
+            cargs = fn.get("arguments")
+            if isinstance(cargs, str):
+                cargs = json.loads(cargs)
+            cmd = (cargs or {}).get("cmd")
+        except Exception as exc:  # noqa: BLE001
+            last = "bad tool arguments: %s" % exc
+            continue
+        if not cmd:
+            last = "tool call had an empty cmd"
+            continue
+        if not SAFE_CMD.match(cmd.strip()):
+            return {"ok": True, "model": model, "cmd": cmd, "executed": False,
+                    "output": "(not executed: outside self-test allowlist)"}
+        try:
+            res = subprocess.run(cmd, shell=True, text=True,
+                                 capture_output=True, timeout=30)
+            out = (res.stdout + res.stderr).strip()[:400]
+            return {"ok": True, "model": model, "cmd": cmd,
+                    "executed": True, "code": res.returncode, "output": out}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": True, "model": model, "cmd": cmd,
+                    "executed": False, "output": "exec error: %s" % exc}
+    return {"ok": False, "model": model, "error": last}
+
+
+def find_working_model(primary, total_mib, args):
+    """Try the primary model, then a couple of safe fallbacks that fit RAM."""
+    budget = max(0, total_mib - max(1600, int(total_mib * 0.25)))
+    candidates = [primary]
+    if not args.no_fallback:
+        for tag, _params, size, _note in MODEL_LADDER:
+            if tag != primary and size <= budget:
+                candidates.append(tag)
+    for cand in candidates:
+        if cand != primary:
+            if not ensure_model(cand, args):
+                continue
+        res = tool_test(cand)
+        if res.get("ok"):
+            return cand, res
+        warn("%s failed tool test: %s" % (cand, res.get("error")))
+    return None, None
+
+
+# ---------------------------------------------------------------------------
+# optional maintenance
+# ---------------------------------------------------------------------------
+
+def clean_disk(args):
+    step(7, "Cleaning safe caches")
+    targets = [
+        os.path.join(HOME, ".cache/Raspberry Pi/Raspberry Pi Imager"),
+        os.path.join(HOME, ".cache/@opencodedesktop-updater/pending"),
+    ]
+    for path in targets:
+        if os.path.isdir(path):
+            size = dir_size(path)
+            if args.dry_run:
+                warn("Would remove %s (%s)" % (path, human_bytes(size)))
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            ok("Removed %s (%s)" % (path, human_bytes(size)))
+    if not args.dry_run:
+        run("sudo -n apt-get clean 2>/dev/null")
+        run("sudo -n journalctl --vacuum-size=20M 2>/dev/null")
+        ok("Ran apt clean + journal vacuum (where permitted)")
+
+
+def prune_models(keep, args):
+    step(8, "Pruning unused models")
+    models = installed_models()
+    extra = sorted(m for m in models if m != keep and "embed" not in m.lower())
+    if not extra:
+        ok("No extra models to prune")
+        return
+    info("Keep: %s" % keep)
+    info("Remove: %s" % ", ".join(extra))
+    if args.dry_run:
+        warn("Dry-run: would remove the models above")
+        return
+    if not args.yes:
+        try:
+            ans = input("Remove these unused models? [y/N] ").strip().lower()
+        except EOFError:
+            ans = ""
+        if ans not in ("y", "yes"):
+            info("Skipped pruning")
+            return
+    for model in extra:
+        res = run("ollama rm %s" % model)
+        if res.returncode == 0:
+            ok("Removed %s" % model)
+        else:
+            warn("Could not remove %s" % model)
+
+
+# ---------------------------------------------------------------------------
+# summary
+# ---------------------------------------------------------------------------
+
+def summary(backend, model, ctx, out_tokens, hw, service):
+    step(9, "Done")
+    print("   %s %s" % (col("Provider  :", "dim"), backend["label"]))
+    print("   %s %s" % (col("Model     :", "dim"), model))
+    print("   %s %s" % (col("Context   :", "dim"), "%d tokens (output %d)" % (ctx, out_tokens)))
+    if backend["kind"] == "local":
+        print("   %s %s" % (col("Service   :", "dim"),
+                            service or "external server (not managed)"))
+    print("   %s %s" % (col("Config    :", "dim"), CONFIG_FILE))
+    if backend["kind"] == "local":
+        print("   %s %s" % (col("Run tool  :", "dim"), PLUGIN_FILE))
+        print("   %s none - everything runs locally via %s" % (
+            col("Cloud use :", "dim"), backend["label"]))
+    else:
+        print("   %s %s (uses API tokens/credits)" % (
+            col("Cloud use :", "dim"), backend["label"]))
+    print()
+    print(col("   Next steps:", "bold"))
+    print("   1. Fully QUIT and reopen the OpenCode desktop app (reloads the config).")
+    print("   2. In the model picker choose: %s -> %s" % (backend["label"], model))
+    if backend["kind"] == "local":
+        print("   3. Use the 'local' agent for system work; it has the run tool.")
+        print("   4. Reboot / restart the Linux container once to clear full swap.")
+    else:
+        print("   3. Keep your API key in %s (the config references it)." % backend.get("env"))
+    print()
+    if backend["kind"] == "local":
+        if hw["swap_free"] * 2 < hw["swap_total"]:
+            warn("Swap is nearly full (%d/%d MiB free). Rebooting will speed things up."
+                 % (hw["swap_free"], hw["swap_total"]))
+        warn("Local speed is limited by this CPU/RAM: expect seconds-to-minutes per reply.")
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+def parse_args():
+    p = argparse.ArgumentParser(
+        description="Configure OpenCode to use any supported AI (local or cloud).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__.split("Usage\n-----", 1)[-1] if "Usage\n-----" in __doc__ else None,
+    )
+    p.add_argument("--backend", help="force a backend/provider (see --list-backends)")
+    p.add_argument("--list-backends", action="store_true",
+                   help="list supported local runtimes + cloud providers and exit")
+    p.add_argument("--local-only", action="store_true",
+                   help="never auto-select a cloud provider")
+    p.add_argument("--model", help="override the model the script auto-picks for your hardware")
+    p.add_argument("--context", type=int, help="override context length")
+    p.add_argument("--output", type=int, dest="output", help="override max output tokens")
+    p.add_argument("--clean", action="store_true", help="remove safe caches + vacuum logs")
+    p.add_argument("--prune", action="store_true", help="remove Ollama models other than chosen")
+    p.add_argument("--no-test", action="store_true", help="skip live tool-call self-test")
+    p.add_argument("--no-fallback", action="store_true", help="do not try alternate models")
+    p.add_argument("--dry-run", action="store_true", help="print actions, change nothing")
+    p.add_argument("-y", "--yes", action="store_true", help="assume yes for prompts")
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+    if args.list_backends:
+        banner()
+        list_backends()
+        return 0
+
+    banner()
+    if args.dry_run:
+        warn("DRY RUN - no changes will be made")
+
+    hw = detect_hardware()
+    print_hardware(hw)
+
+    backend = choose_backend(args)
+    if backend is None:
+        return 1
+    local = backend["kind"] == "local"
+
+    chosen = None
+    if backend["id"] == "ollama":
+        chosen, assessed, reserve = recommend_model(hw)
+        print_fitness(hw, assessed, chosen)
+    elif local:
+        print_generic_fitness(hw, backend)
+    else:
+        print_cloud_note(backend)
+
+    if not ensure_backend(backend, args):
+        if not args.dry_run:
+            return 1
+
+    # The script decides the model from the detected hardware; --model overrides.
+    if args.model:
+        model = args.model
+        info("Model forced by --model: %s" % model)
+    elif backend["id"] == "ollama":
+        model = chosen["tag"]
+        ok("Auto-picked model: %s (%s, ~%.1f gen tok/s)" % (
+            model, chosen["verdict"], chosen["gen_tps"]))
+        info("(budget ~%d MiB after %d MiB reserve)" % (
+            max(0, hw["total_mib"] - reserve), reserve))
+    else:
+        model = choose_best_model(backend, hw, args)
+        if not model:
+            fail("No models are available from %s." % backend["label"])
+            info("Load/download a model in %s, then re-run." % backend["label"])
+            if not args.dry_run:
+                return 1
+            model = "<model>"
+        else:
+            ok("Auto-picked model: %s" % model)
+            params = params_from_name(model)
+            if params:
+                a = assess_model(hw, model, params, int(params * 1200))
+                info("estimated on this hardware: %s, ~%.1f gen tok/s, ~%.0fs "
+                     "to first token" % (a["verdict"], a["gen_tps"], a["ttft_s"]))
+
+    if args.context:
+        ctx = args.context
+    elif local:
+        ctx = recommend_context(hw["total_mib"], model)
+    else:
+        ctx = 128000
+    out_tokens = args.output or (2048 if ctx <= 4096 else 4096)
+
+    if backend["id"] == "ollama":
+        if not ensure_model(model, args) and not args.dry_run:
+            return 1
+    elif local and not args.dry_run:
+        have = backend_models(backend)
+        if have and model not in have:
+            warn("%s is not in %s's model list (%s)." % (
+                model, backend["label"], ", ".join(sorted(have)) or "empty"))
+            warn("Load that model in %s, or pass --model with a loaded name."
+                 % backend["label"])
+
+    service = None
+    if backend["id"] == "ollama":
+        service = configure_service(ctx, args)
+        if not args.dry_run:
+            wait_ollama(30)
+
+    if not args.no_test and not args.dry_run:
+        step(5, "Self-test: can the model act on this machine?")
+        if backend["kind"] == "cloud" and not backend.get("openai_tools"):
+            info("Cloud provider - skipping live tool test (verify in the app).")
+        elif backend["id"] == "ollama":
+            caps = model_capabilities(model)
+            if "tools" not in caps:
+                warn("%s does not advertise tool support; looking for a fallback ..." % model)
+                found, _res = find_working_model(model, hw["total_mib"], args)
+                if found:
+                    model, ctx = found, (args.context or recommend_context(hw["total_mib"], found))
+                    out_tokens = args.output or (2048 if ctx <= 4096 else 4096)
+            res = tool_test(model)
+            if not res.get("ok"):
+                warn("%s: %s" % (model, res.get("error")))
+                found, res2 = find_working_model(model, hw["total_mib"], args)
+                if found:
+                    model = found
+                    res = res2
+                    ctx = args.context or recommend_context(hw["total_mib"], model)
+                    out_tokens = args.output or (2048 if ctx <= 4096 else 4096)
+                    service = configure_service(ctx, args)
+            report_tool_test(res)
+        else:
+            res = openai_tool_test(backend, model)
+            if not res.get("ok"):
+                warn("%s: %s" % (model, res.get("error")))
+            report_tool_test(res)
+
+    configure_opencode(backend, model, ctx, out_tokens, args)
+
+    if args.clean:
+        clean_disk(args)
+    if args.prune:
+        if backend["id"] == "ollama":
+            prune_models(model, args)
+        else:
+            info("Pruning is only supported for Ollama; skipping.")
+
+    summary(backend, model, ctx, out_tokens, hw, service)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
