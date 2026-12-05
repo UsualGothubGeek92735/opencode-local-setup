@@ -10,12 +10,27 @@ permissions:
 
 jobs:
   build:
-    name: build (${{ matrix.os }})
+    name: build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental || false }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-13, macos-14]
+        include:
+          - os: ubuntu-latest
+            label: linux-x86_64
+          - os: windows-latest
+            label: windows-x86_64
+          - os: macos-15-intel
+            label: macos-15-intel
+          - os: macos-15
+            label: macos-15-arm64
+          - os: macos-26-intel
+            label: macos-26-intel
+            experimental: true
+          - os: macos-26
+            label: macos-26-arm64
+            experimental: true
     steps:
       - uses: actions/checkout@v4
 
@@ -35,7 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x dist/opencode-local-setup
-          OUT="opencode-local-setup-${RUNNER_OS}-${RUNNER_ARCH}"
+          OUT="opencode-local-setup-${{ matrix.label }}"
           tar -czf "${OUT}.tar.gz" -C dist opencode-local-setup
           shasum -a 256 "${OUT}.tar.gz" > "${OUT}.sha256"
 
@@ -43,14 +58,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $out = "opencode-local-setup-Windows-$env:RUNNER_ARCH"
+          $out = "opencode-local-setup-${{ matrix.label }}"
           Compress-Archive -Path dist/opencode-local-setup.exe -DestinationPath "$out.zip"
           (Get-FileHash "$out.zip" -Algorithm SHA256).Hash | Out-File "$out.sha256"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: opencode-local-setup-${{ matrix.os }}
+          name: opencode-local-setup-${{ matrix.label }}
           path: |
             opencode-local-setup-*.tar.gz
             opencode-local-setup-*.zip
