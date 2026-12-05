@@ -12,12 +12,11 @@ jobs:
   build:
     name: build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.experimental || false }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             label: linux-x86_64
           - os: windows-latest
             label: windows-x86_64
@@ -27,10 +26,8 @@ jobs:
             label: macos-15-arm64
           - os: macos-26-intel
             label: macos-26-intel
-            experimental: true
           - os: macos-26
             label: macos-26-arm64
-            experimental: true
     steps:
       - uses: actions/checkout@v4
 
@@ -60,7 +57,8 @@ jobs:
         run: |
           $out = "opencode-local-setup-${{ matrix.label }}"
           Compress-Archive -Path dist/opencode-local-setup.exe -DestinationPath "$out.zip"
-          (Get-FileHash "$out.zip" -Algorithm SHA256).Hash | Out-File "$out.sha256"
+          $hash = (Get-FileHash "$out.zip" -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$out.sha256", "$hash  $out.zip`n")
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -71,3 +69,34 @@ jobs:
             opencode-local-setup-*.zip
             opencode-local-setup-*.sha256
           if-no-files-found: error
+
+  release:
+    name: release
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="v0.1.${GITHUB_RUN_NUMBER}"
+          TITLE="Build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; skipping."
+            exit 0
+          fi
+          gh release create "$TAG" release-assets/* \
+            --target "$GITHUB_SHA" \
+            --title "$TITLE" \
+            --generate-notes

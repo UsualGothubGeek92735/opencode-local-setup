@@ -29,6 +29,7 @@ Usage
   python3 opencode-local-setup.py --list-backends # show every supported AI
   python3 opencode-local-setup.py --backend lmstudio
   python3 opencode-local-setup.py --backend openai --model gpt-4o-mini
+  python3 opencode-local-setup.py --backend custom --base-url https://api.example.com/v1 --model my-model
   python3 opencode-local-setup.py --dry-run
   python3 opencode-local-setup.py --model qwen2.5:1.5b
   python3 opencode-local-setup.py --clean --prune --yes
@@ -39,6 +40,8 @@ Options
   --list-backends  list supported local runtimes + cloud providers and exit
   --local-only     never auto-select a cloud provider
   --model TAG      force a specific model (Ollama tag, GGUF name, or API id)
+  --base-url URL   OpenAI-compatible base URL for --backend custom
+  --api-key-env V  env var holding the key for --backend custom (default OPENAI_API_KEY)
   --context N      override context length
   --output N       override max output tokens
   --clean          remove known-safe caches + vacuum apt/journal
@@ -568,6 +571,9 @@ LOCAL_BACKENDS = {
 }
 
 CLOUD_BACKENDS = {
+    "custom": {"label": "Custom OpenAI-compatible API", "npm": "@ai-sdk/openai-compatible",
+               "env": "OPENAI_API_KEY", "model": None, "api_url": "",
+               "openai_tools": True, "custom": True, "optional_key": True},
     "openai": {"label": "OpenAI", "npm": "@ai-sdk/openai",
                "env": "OPENAI_API_KEY", "model": "gpt-4o-mini",
                "api_url": "https://api.openai.com/v1", "openai_tools": True},
@@ -615,6 +621,12 @@ def all_backends():
         d = dict(cfg)
         d.update(id=bid, kind="cloud", url=None,
                  api_key=os.environ.get(cfg.get("env") or "", None))
+        if bid == "custom":
+            base = (os.environ.get("OPENAI_BASE_URL") or "").rstrip("/")
+            if base:
+                d["url"] = base[:-3] if base.endswith("/v1") else base
+                d["api_url"] = base
+            d["model"] = os.environ.get("OPENAI_MODEL") or d.get("model")
         out[bid] = d
     return out
 
@@ -657,6 +669,9 @@ def backend_reachable(backend, timeout=3):
 
 def backend_detected(backend):
     if backend["kind"] == "cloud":
+        if backend.get("custom"):
+            return bool(backend.get("url")) and bool(
+                os.environ.get(backend.get("env") or "", ""))
         return bool(os.environ.get(backend.get("env") or "", ""))
     if backend["id"] == "ollama":
         return bool(shutil.which("ollama")) or backend_reachable(backend)
@@ -702,7 +717,9 @@ def choose_best_model(backend, hw, args):
     if args.model:
         return args.model
     if backend["kind"] == "cloud":
-        return backend.get("model")
+        if backend.get("model"):
+            return backend["model"]
+        return pick_unknown_model(sorted(backend_models(backend)))
     if backend["id"] == "ollama":
         return recommend_model(hw)[0]["tag"]
     models = sorted(backend_models(backend))
@@ -761,11 +778,21 @@ def ensure_backend(backend, args):
     step(3, "Provider: %s" % backend["label"])
     if backend["kind"] == "cloud":
         env = backend.get("env")
-        if not os.environ.get(env or ""):
-            fail("%s needs %s in the environment." % (backend["label"], env))
-            print("   export %s=...   then re-run, or pass --backend NAME" % env)
+        if backend.get("custom") and not backend.get("url"):
+            fail("Custom backend needs OPENAI_BASE_URL (or --base-url).")
+            print("   export OPENAI_BASE_URL=https://api.example.com/v1")
+            print("   export OPENAI_API_KEY=...   # optional for no-auth endpoints")
+            print("   export OPENAI_MODEL=...     # optional; or pass --model")
             return False
-        ok("%s key found in %s" % (backend["label"], env))
+        if not os.environ.get(env or ""):
+            if backend.get("optional_key"):
+                warn("No %s set (continuing; fine for no-auth endpoints)" % env)
+            else:
+                fail("%s needs %s in the environment." % (backend["label"], env))
+                print("   export %s=...   then re-run, or pass --backend NAME" % env)
+                return False
+        else:
+            ok("%s key found in %s" % (backend["label"], env))
         return True
     if backend["id"] == "ollama":
         if not ensure_ollama(args):
@@ -812,6 +839,7 @@ def list_backends():
         status = col("key set", "green") if backend_detected(b) else col("no key", "dim")
         print("   %-11s %-36s [%s]  env=%s" % (bid, b["label"], status, b.get("env")))
     print("\nUse: --backend NAME   (default: auto-detect a local runtime, then Ollama)")
+    print("Any other AI: --backend custom with OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL")
 
 
 def print_generic_fitness(hw, backend):
@@ -846,6 +874,17 @@ def print_cloud_note(backend):
 
 def provider_config(backend, model, ctx, out_tokens):
     if backend["kind"] == "cloud":
+        if backend.get("custom"):
+            options = {"baseURL": (backend.get("api_url") or "").rstrip("/")}
+            if os.environ.get(backend.get("env") or ""):
+                options["apiKey"] = "{env:%s}" % backend["env"]
+            return backend["id"], {
+                "npm": backend["npm"],
+                "name": backend["label"],
+                "options": options,
+                "models": {model: {"name": model, "tool_call": True,
+                                   "limit": {"context": ctx, "output": out_tokens}}},
+            }
         return backend["id"], {
             "npm": backend["npm"],
             "name": backend["label"],
@@ -1531,6 +1570,10 @@ def parse_args():
     p.add_argument("--local-only", action="store_true",
                    help="never auto-select a cloud provider")
     p.add_argument("--model", help="override the model the script auto-picks for your hardware")
+    p.add_argument("--base-url",
+                   help="OpenAI-compatible base URL for --backend custom (sets OPENAI_BASE_URL)")
+    p.add_argument("--api-key-env",
+                   help="env var holding the key for --backend custom (default OPENAI_API_KEY)")
     p.add_argument("--context", type=int, help="override context length")
     p.add_argument("--output", type=int, dest="output", help="override max output tokens")
     p.add_argument("--clean", action="store_true", help="remove safe caches + vacuum logs")
@@ -1544,6 +1587,12 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.base_url:
+        os.environ["OPENAI_BASE_URL"] = args.base_url
+    if args.api_key_env:
+        key = os.environ.get(args.api_key_env)
+        if key:
+            os.environ["OPENAI_API_KEY"] = key
     if args.list_backends:
         banner()
         list_backends()
