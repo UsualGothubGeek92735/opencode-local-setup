@@ -229,4 +229,7 @@ provide the same macOS/Windows runner labels as GitHub-hosted runners.
 - Raised local generation and shell timeouts to 4 hours, and kept the Ollama model
   loaded (`OLLAMA_KEEP_ALIVE=-1`) so slow 1.5B-class models do not time out or
   reload between steps.
+- Made the `run` plugin work with both OpenCode 1.x and the OpenCode 2.x desktop
+  app. The plugin is auto-discovered, and the local model now appears in the
+  desktop model list.
 - Added this README and its Updates section.

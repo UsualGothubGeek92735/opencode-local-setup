@@ -1196,11 +1196,9 @@ def deep_merge(base, extra):
 
 
 PLUGIN_TEMPLATE = r'''import { exec } from "node:child_process"
-import { tool } from "__TOOL_PATH__"
 
 const MAX_OUTPUT = 8000
 const TIMEOUT_MS = 14400000
-
 const LOCAL_PROMPT = "__LOCAL_PROMPT__"
 
 function blocked(cmd) {
@@ -1208,7 +1206,7 @@ function blocked(cmd) {
     || /:\(\)\s*\{.*\};?\s*:/i.test(cmd)
 }
 
-function execute(cmd, cwd) {
+function runCommand(cmd, cwd) {
   return new Promise((resolve) => {
     exec(cmd, { cwd, shell: "/bin/bash", timeout: TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
       const out = [stdout, stderr].filter((s) => s && s.length).join("\n").trim()
@@ -1220,28 +1218,72 @@ function execute(cmd, cwd) {
   })
 }
 
-export const LocalRunPlugin = async () => ({
-  tool: {
-    run: tool({
-      description:
-        "Run a bash command on this computer and return its output. Use for everything: " +
-        "list (ls), read (cat), write (printf ... > file), edit (sed -i), run programs, " +
-        "install packages (apt), and disk/OS work (dd, mkfs, image writers). " +
-        "Put the full command in cmd. One command per call; read output, then continue.",
-      args: {
-        cmd: tool.schema.string().describe("The full bash command to run"),
-      },
-      async execute(args, context) {
-        const cmd = String(args.cmd ?? "").trim()
-        if (!cmd) return "exit=1\nno command provided"
-        if (blocked(cmd)) return "exit=1\nrefused: catastrophic command blocked (root wipe / fork bomb)"
-        return execute(cmd, context.directory)
-      },
-    }),
-  },
-})
+const TOOL_DESCRIPTION =
+  "Run a bash command on this computer and return its output. Use for everything: " +
+  "list (ls), read (cat), write (printf ... > file), edit (sed -i), run programs, " +
+  "install packages (apt), and disk/OS work (dd, mkfs, image writers). " +
+  "Put the full command in cmd. One command per call; read output, then continue."
 
-export default LocalRunPlugin
+const CMD_SCHEMA = {
+  type: "object",
+  properties: { cmd: { type: "string", description: "The full bash command to run" } },
+  required: ["cmd"],
+  additionalProperties: false,
+}
+
+// OpenCode 2.x loads the default export as a V2 plugin definition. OpenCode
+// 1.x only knows function plugins, so choose the default export at load time
+// based on whether the V2 plugin package is available.
+let pluginExport = null
+let isV2 = false
+try {
+  const { Plugin } = await import("@opencode/plugin")
+  if (Plugin && typeof Plugin.define === "function") {
+    isV2 = true
+    pluginExport = Plugin.define({
+      id: "local-run",
+      async setup(ctx) {
+        await ctx.tool.transform((editor) => {
+          editor.add({
+            name: "run",
+            description: TOOL_DESCRIPTION,
+            input: CMD_SCHEMA,
+            async execute(input) {
+              const cmd = String(input.cmd ?? "").trim()
+              if (!cmd) return { content: "exit=1\nno command provided" }
+              if (blocked(cmd)) return { content: "exit=1\nrefused: catastrophic command blocked (root wipe / fork bomb)" }
+              return { content: await runCommand(cmd, ctx.location.directory) }
+            },
+          })
+        })
+      },
+    })
+  }
+} catch (err) {
+  // V1 runtime: @opencode/plugin is not available.
+}
+
+if (!isV2) {
+  pluginExport = async () => {
+    const { tool } = await import("file://__TOOL_PATH__")
+    return {
+      tool: {
+        run: tool({
+          description: TOOL_DESCRIPTION,
+          args: { cmd: tool.schema.string().describe("The full bash command to run") },
+          async execute(args, context) {
+            const cmd = String(args.cmd ?? "").trim()
+            if (!cmd) return "exit=1\nno command provided"
+            if (blocked(cmd)) return "exit=1\nrefused: catastrophic command blocked (root wipe / fork bomb)"
+            return runCommand(cmd, context.directory)
+          },
+        }),
+      },
+    }
+  }
+}
+
+export default pluginExport
 '''
 
 LOCAL_PROMPT = (
@@ -1290,7 +1332,6 @@ def configure_opencode(backend, model, ctx, out_tokens, args):
             warn("Could not parse existing config (%s); writing a fresh one." % exc)
             existing = {}
 
-    plugin_url = "file://" + PLUGIN_FILE
     provider_id, pcfg = provider_config(backend, model, ctx, out_tokens)
     provider_model = provider_id + "/" + model
     desired = {
@@ -1335,19 +1376,25 @@ def configure_opencode(backend, model, ctx, out_tokens, args):
     if not local:
         merged.get("agent", {}).pop("local", None)
 
-    # Register our run plugin for local backends; remove it for cloud ones.
-    plugins = merged.get("plugin")
-    if not isinstance(plugins, list):
-        plugins = []
-    if local:
-        if plugin_url not in plugins:
-            plugins.append(plugin_url)
-    else:
-        plugins = [p for p in plugins if p != plugin_url]
-    if plugins:
-        merged["plugin"] = plugins
-    else:
-        merged.pop("plugin", None)
+    # The run plugin is auto-discovered from ~/.config/opencode/plugin/ by
+    # both OpenCode 1.x and 2.x. Do not record a file URL in config: V2
+    # requires configured plugin paths to be directories.
+    for key in ("plugin", "plugins"):
+        entries = merged.get(key)
+        if not isinstance(entries, list):
+            continue
+        kept = []
+        for entry in entries:
+            text = entry if isinstance(entry, str) else ""
+            if isinstance(entry, dict):
+                text = entry.get("package", "")
+            if isinstance(text, str) and "local-run" in text:
+                continue
+            kept.append(entry)
+        if kept:
+            merged[key] = kept
+        else:
+            merged.pop(key, None)
 
     if args.dry_run:
         warn("Dry-run: would write %s and %s" % (CONFIG_FILE, PLUGIN_FILE))
