@@ -18,6 +18,8 @@ jobs:
         include:
           - os: ubuntu-22.04
             label: linux-x86_64
+          - os: ubuntu-22.04-arm
+            label: linux-arm64
           - os: windows-latest
             label: windows-x86_64
           - os: macos-15-intel
@@ -32,14 +34,44 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
+        if: runner.os != 'Linux'
         with:
           python-version: "3.12"
 
       - name: Install PyInstaller
+        if: runner.os != 'Linux'
         run: python -m pip install --upgrade pip pyinstaller
 
-      - name: Build
+      - name: Build (macOS / Windows)
+        if: runner.os != 'Linux'
         run: pyinstaller --onefile --name opencode-local-setup opencode-local-setup.py
+
+      # Linux binaries are built inside Debian 11 (glibc 2.31) instead of on the
+      # runner, so the result launches on Debian 11+, Ubuntu 20.04+, Raspberry Pi
+      # OS Bullseye/Bookworm and any other glibc 2.31+ distribution. The arm64 job
+      # runs on a native arm64 runner, so Raspberry Pi OS (64-bit) gets a binary
+      # built for its own CPU instead of an x86_64 one that cannot execute.
+      - name: Build (Linux, portable glibc 2.31)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src python:3.12-bullseye \
+            bash -c 'set -e
+              python -m pip install --upgrade pip pyinstaller
+              pyinstaller --onefile --name opencode-local-setup opencode-local-setup.py'
+          sudo chown -R "$(id -u):$(id -g)" build dist opencode-local-setup.spec
+
+      # Prove the Linux artifact actually runs before it is published.
+      - name: Smoke test (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          file dist/opencode-local-setup
+          chmod +x dist/opencode-local-setup
+          ./dist/opencode-local-setup --list-backends
+          ./dist/opencode-local-setup --dry-run --yes
 
       - name: Package (Unix)
         if: runner.os != 'Windows'
@@ -78,11 +110,21 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+
+      # Universal fallback: the script has no third-party dependencies and only
+      # needs Python 3.7+, so it runs on every architecture without a prebuilt
+      # binary (32-bit Raspberry Pi OS, Alpine/musl, ARMv6 boards, ...).
+      - name: Attach universal source fallback
+        run: |
+          set -euo pipefail
+          cp opencode-local-setup.py release-assets/
 
       - name: Create GitHub release
         env:

@@ -163,9 +163,17 @@ def dir_size(path):
 # ---------------------------------------------------------------------------
 
 def cpu_name():
+    # x86 exposes "model name"; 64-bit ARM (Raspberry Pi OS 64-bit) exposes
+    # "Model"/"Hardware"; 32-bit ARM exposes "model name" or "Processor".
+    info = {}
     for line in read_file("/proc/cpuinfo").splitlines():
-        if line.lower().startswith("model name"):
-            return line.split(":", 1)[1].strip()
+        key, sep, val = line.partition(":")
+        if sep:
+            info.setdefault(key.strip().lower(), val.strip())
+    for key in ("model name", "model", "hardware", "processor"):
+        val = info.get(key)
+        if val and not val.isdigit():
+            return val
     return platform.processor() or "unknown CPU"
 
 
@@ -258,7 +266,7 @@ def cpu_details():
     logical = None
     for line in read_file("/proc/cpuinfo").splitlines():
         low = line.lower()
-        if low.startswith("flags"):
+        if low.startswith("flags") or low.startswith("features"):
             flags.update(line.split(":", 1)[1].split())
         elif low.startswith("cpu mhz"):
             try:
@@ -289,6 +297,8 @@ def cpu_details():
         simd = "AVX"
     elif "sse4_2" in flags:
         simd = "SSE4.2"
+    elif "asimd" in flags or "neon" in flags:
+        simd = "NEON"          # ARM (Raspberry Pi and other SBCs)
     else:
         simd = "baseline"
     return {"flags": flags, "simd": simd,
@@ -1590,7 +1600,8 @@ def summary(backend, model, ctx, out_tokens, hw, service):
     print("   2. In the model picker choose: %s -> %s" % (backend["label"], model))
     if backend["kind"] == "local":
         print("   3. Use the 'local' agent for system work; it has the run tool.")
-        print("   4. Reboot / restart the Linux container once to clear full swap.")
+        if hw["swap_free"] * 2 < hw["swap_total"]:
+            print("   4. Reboot once to clear swap before a long session.")
     else:
         print("   3. Keep your API key in %s (the config references it)." % backend.get("env"))
     print()

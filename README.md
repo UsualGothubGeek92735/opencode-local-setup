@@ -15,25 +15,30 @@ Every push to `main` automatically builds and publishes a new GitHub Release wit
 
 | Platform | Architecture | File |
 | --- | --- | --- |
-| Linux | x86_64 (glibc 2.35+) | `opencode-local-setup-linux-x86_64.tar.gz` |
+| Linux | x86_64 (glibc 2.31+) | `opencode-local-setup-linux-x86_64.tar.gz` |
+| Linux | arm64 / aarch64 (Raspberry Pi OS 64-bit) | `opencode-local-setup-linux-arm64.tar.gz` |
 | Windows | x86_64 | `opencode-local-setup-windows-x86_64.zip` |
 | macOS 15 | Intel | `opencode-local-setup-macos-15-intel.tar.gz` |
 | macOS 15 | Apple Silicon | `opencode-local-setup-macos-15-arm64.tar.gz` |
 | macOS 26 | Intel | `opencode-local-setup-macos-26-intel.tar.gz` |
 | macOS 26 | Apple Silicon | `opencode-local-setup-macos-26-arm64.tar.gz` |
+| Any | any | `opencode-local-setup.py` (run from source, no dependencies) |
 
 Each archive has a matching `.sha256` file. Get the latest release here:
 
 **https://github.com/UsualGothubGeek92735/opencode-local-setup/releases/latest**
 
-The Linux executable is built on Ubuntu 22.04, so it targets glibc 2.35+ and runs
-on Ubuntu 22.04+, Debian 12+, and most current glibc-based distributions. Alpine
-and other musl-only systems should run the script from source.
+Linux binaries are built on Debian 11 against glibc 2.31, so they launch on
+Debian 11+, Ubuntu 20.04+, Raspberry Pi OS Bullseye/Bookworm, Fedora 32+ and most
+other glibc-based distributions. Check `uname -m` to pick the right file:
+`x86_64` -> `linux-x86_64`, `aarch64` / `arm64` -> `linux-arm64`. Alpine and
+other musl-only systems, 32-bit Raspberry Pi OS, and any other architecture
+without a prebuilt binary should run `opencode-local-setup.py` from source.
 
 ### Linux / macOS
 
 ```bash
-tar -xzf opencode-local-setup-linux-x86_64.tar.gz   # or the macOS file
+tar -xzf opencode-local-setup-linux-x86_64.tar.gz   # arm64: -linux-arm64.tar.gz
 chmod +x opencode-local-setup
 ./opencode-local-setup
 ```
@@ -52,6 +57,34 @@ xattr -d com.apple.quarantine opencode-local-setup
 ```
 
 or right-click the file and choose **Open**.
+
+### Raspberry Pi OS
+
+Pick the image that matches your Pi (64-bit is the default download from
+raspberrypi.com):
+
+```bash
+# Raspberry Pi OS 64-bit - native arm64 binary
+tar -xzf opencode-local-setup-linux-arm64.tar.gz
+chmod +x opencode-local-setup
+./opencode-local-setup
+```
+
+There is no 32-bit ARM binary (PyInstaller no longer ships an armv7
+bootloader), so on Raspberry Pi OS **Legacy / 32-bit** - and on any other
+machine whose `uname -m` has no matching archive - run the script directly.
+It needs nothing but Python 3.7+, which every Raspberry Pi OS release ships:
+
+```bash
+curl -fsSL -o opencode-local-setup.py \
+  https://github.com/UsualGothubGeek92735/opencode-local-setup/releases/latest/download/opencode-local-setup.py
+chmod +x opencode-local-setup.py
+./opencode-local-setup.py
+```
+
+Both paths do exactly the same thing: detect the hardware, install/start a
+local runtime, pick a model that fits the Pi's RAM, tune it, and write the
+OpenCode config.
 
 ### Windows
 
@@ -181,7 +214,7 @@ the generated config and plugin before use. Cloud backends do not install the lo
 git clone https://github.com/UsualGothubGeek92735/opencode-local-setup.git
 cd opencode-local-setup
 
-# Run directly (Python 3.10+)
+# Run directly (Python 3.7+, standard library only - no pip install needed)
 python3 opencode-local-setup.py --list-backends
 
 # Build a standalone executable
@@ -191,15 +224,44 @@ pyinstaller --onefile --name opencode-local-setup opencode-local-setup.py
 
 ## Continuous integration and releases
 
-`.github/workflows/build.yml` builds Linux, Windows, macOS 15 Intel/ARM, and
-macOS 26 Intel/ARM with PyInstaller. When a push to `main` succeeds, the `release`
-job downloads every artifact and creates a new GitHub Release tagged
-`v0.1.<run_number>` with all archives and `.sha256` files attached.
+`.github/workflows/build.yml` builds Linux x86_64, Linux arm64 (Raspberry Pi OS
+64-bit), Windows, macOS 15 Intel/ARM, and macOS 26 Intel/ARM with PyInstaller.
+
+- Both Linux jobs build inside a Debian 11 container, so the binaries target
+  glibc 2.31 instead of whatever the runner happens to ship, and the arm64 job
+  runs on a native arm64 runner rather than an emulated one.
+- Each Linux binary is executed (`--list-backends` and a full `--dry-run`) right
+  after it is built, so a Linux artifact that does nothing can never be
+  published.
+- When a push to `main` succeeds, the `release` job downloads every artifact,
+  adds `opencode-local-setup.py` as a universal fallback, and creates a new
+  GitHub Release tagged `v0.1.<run_number>` with all archives and `.sha256`
+  files attached.
 
 A `.gitlab-ci.yml` fallback is included for GitLab runners. GitLab CI cannot always
 provide the same macOS/Windows runner labels as GitHub-hosted runners.
 
 ## Updates
+
+### 2026-12-07
+
+- **Linux actually works now, including on Raspberry Pi OS.** The only Linux
+  binary was x86_64, so on any ARM machine the release failed immediately with
+  `cannot execute binary file: Exec format error`. Added a native `linux-arm64`
+  build that runs on Raspberry Pi OS 64-bit.
+- Linux binaries are now built inside Debian 11 and target glibc 2.31 instead of
+  2.35, so Debian 11+, Ubuntu 20.04+ and Raspberry Pi OS Bullseye/Bookworm all
+  launch them.
+- CI executes every Linux binary after building it (`--list-backends` plus a
+  full `--dry-run`), so a Linux artifact that does nothing is no longer shippable.
+- Every release now ships `opencode-local-setup.py` as well. It has no
+  dependencies and runs on Python 3.7+, which covers 32-bit Raspberry Pi OS,
+  Alpine/musl, ARMv6 boards and everything else without a prebuilt binary.
+- Hardware detection understands ARM `/proc/cpuinfo` (`Model`, `Features`), so a
+  Raspberry Pi now reports its real CPU name and `NEON` instead of
+  `unknown CPU` / `baseline`.
+- The final summary no longer tells non-container users to "restart the Linux
+  container", and only mentions swap when swap is actually full.
 
 ### 2026-12-05
 
