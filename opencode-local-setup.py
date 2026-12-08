@@ -1581,6 +1581,19 @@ def configure_opencode(backend, model, ctx, out_tokens, args):
                 },
                 "permission": {"edit": "allow"},
             }
+            # Also make Build mode work with the local model + run tool.
+            desired["agent"]["build"] = {
+                "model": provider_model,
+                "prompt": LOCAL_PROMPT,
+                "tools": {
+                    "bash": True, "read": True, "write": True, "edit": True,
+                    "grep": True, "glob": True, "list": True,
+                    "webfetch": False, "websearch": False, "task": False,
+                    "todowrite": False, "lsp": False, "skill": False,
+                    "question": False,
+                },
+                "permission": {"edit": "allow"},
+            }
         else:
             desired["agent"]["build"] = {
                 "model": provider_model,
