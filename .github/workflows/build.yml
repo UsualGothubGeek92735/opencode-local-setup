@@ -73,6 +73,13 @@ jobs:
           ./dist/opencode-local-setup --list-backends
           ./dist/opencode-local-setup --dry-run --yes
 
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\dist\opencode-local-setup.exe --list-backends
+          .\dist\opencode-local-setup.exe --dry-run --yes
+
       - name: Package (Unix)
         if: runner.os != 'Windows'
         shell: bash

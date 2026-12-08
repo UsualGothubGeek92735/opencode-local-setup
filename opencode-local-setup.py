@@ -66,11 +66,22 @@ import sys
 import time
 import urllib.request
 
+IS_WINDOWS = sys.platform == "win32"
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(HOME, ".config", "opencode")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "opencode.jsonc")
 PLUGIN_FILE = os.path.join(CONFIG_DIR, "plugin", "local-run.js")
 OLLAMA_URL = "http://127.0.0.1:11434"
+
+
+def is_root():
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+    return hasattr(os, "geteuid") and os.geteuid() == 0
 
 # ---------------------------------------------------------------------------
 # pretty output
@@ -174,7 +185,27 @@ def cpu_name():
         val = info.get(key)
         if val and not val.isdigit():
             return val
-    return platform.processor() or "unknown CPU"
+    if IS_WINDOWS:
+        try:
+            out = run("wmic cpu get Name /value", timeout=10).stdout
+            for line in out.splitlines():
+                if line.lower().startswith("name="):
+                    name = line.split("=", 1)[1].strip()
+                    if name:
+                        return name
+        except Exception:
+            pass
+        try:
+            import winreg
+            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                 r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+            name = winreg.QueryValueEx(key, "ProcessorNameString")[0]
+            winreg.CloseKey(key)
+            if name:
+                return name.strip()
+        except Exception:
+            pass
+    return platform.processor() or platform.machine() or "unknown CPU"
 
 
 def meminfo():
@@ -187,6 +218,37 @@ def meminfo():
                 data[key] = int(parts[0])  # KiB
             except ValueError:
                 data[key] = 0
+    if data:
+        return data
+    # Windows / other non-/proc systems
+    if IS_WINDOWS:
+        try:
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(stat)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                data["MemTotal"] = int(stat.ullTotalPhys // 1024)
+                data["MemAvailable"] = int(stat.ullAvailPhys // 1024)
+                swap_total = max(0, int(stat.ullTotalPageFile - stat.ullTotalPhys) // 1024)
+                swap_avail = max(0, int(stat.ullAvailPageFile - stat.ullAvailPhys) // 1024)
+                data["SwapTotal"] = swap_total
+                data["SwapFree"] = swap_avail
+        except Exception:
+            pass
     return data
 
 
@@ -289,6 +351,20 @@ def cpu_details():
                 mhz = int(read_file(path).strip()) / 1000.0
             except ValueError:
                 pass
+    if IS_WINDOWS:
+        logical = logical or os.cpu_count() or 1
+        try:
+            out = run("wmic cpu get MaxClockSpeed,NumberOfCores /value", timeout=10).stdout
+            for line in out.splitlines():
+                if line.lower().startswith("maxclockspeed="):
+                    mhz = mhz or float(line.split("=", 1)[1].strip())
+                elif line.lower().startswith("numberofcores="):
+                    physical = physical or int(line.split("=", 1)[1].strip())
+        except Exception:
+            pass
+        # Windows doesn't expose SIMD flags portably; assume modern x86 baseline.
+        if not flags and platform.machine().lower() in ("amd64", "x86_64", "x86"):
+            flags.update(["sse4_2", "avx", "avx2"])
     if "avx512f" in flags:
         simd = "AVX-512"
     elif "avx2" in flags:
@@ -308,7 +384,11 @@ def cpu_details():
 
 def detect_hardware():
     mem = meminfo()
-    usage = shutil.disk_usage("/")
+    disk_root = os.environ.get("SystemDrive", "C:") + "\\" if IS_WINDOWS else "/"
+    try:
+        usage = shutil.disk_usage(disk_root)
+    except Exception:
+        usage = shutil.disk_usage(HOME)
     cpu = cpu_details()
     return {
         "cpu": cpu_name(),
@@ -617,6 +697,20 @@ CLOUD_BACKENDS = {
                    "api_url": "https://api.together.xyz/v1", "openai_tools": True},
 }
 
+BACKEND_ALIASES = {
+    "claude": "anthropic",
+    "gemini": "google",
+    "gpt": "openai",
+    "chatgpt": "openai",
+    "grok": "xai",
+    "llama.cpp": "llamacpp",
+    "llama-cpp": "llamacpp",
+    "lm-studio": "lmstudio",
+    "local-ai": "localai",
+    "text-generation-webui": "textgen",
+    "oobabooga": "textgen",
+}
+
 LOCAL_ORDER = ["ollama", "lmstudio", "llamacpp", "localai", "jan",
                "vllm", "koboldcpp", "textgen"]
 
@@ -760,7 +854,9 @@ def wait_backend(backend, seconds=20):
 def choose_backend(args):
     backends = all_backends()
     if getattr(args, "backend", None):
-        b = backends.get(args.backend)
+        name = args.backend.strip().lower()
+        name = BACKEND_ALIASES.get(name, name)
+        b = backends.get(name)
         if not b:
             fail("Unknown backend %r. Run with --list-backends." % args.backend)
             return None
@@ -899,7 +995,8 @@ def provider_config(backend, model, ctx, out_tokens):
             "npm": backend["npm"],
             "name": backend["label"],
             "options": {"apiKey": "{env:%s}" % backend["env"]},
-            "models": {model: {"name": model, "tool_call": True}},
+            "models": {model: {"name": model, "tool_call": True,
+                               "limit": {"context": ctx, "output": out_tokens}}},
         }
     options = {"baseURL": backend_url(backend, "/v1")}
     if backend["id"] == "ollama":
@@ -939,6 +1036,7 @@ def openai_tool_test(backend, model, timeout=3600):
     headers = openai_headers(backend)
     headers["Content-Type"] = "application/json"
     last = "no attempt"
+    test_cmd = "Get-ComputerInfo | Select-Object CsName,OsName | Format-List" if IS_WINDOWS else "uname -a"
     for _attempt in range(3):
         body = {
             "model": model,
@@ -946,7 +1044,7 @@ def openai_tool_test(backend, model, timeout=3600):
                 {"role": "system", "content":
                     "You are an agent controlling this computer. You MUST respond by "
                     "calling the run tool with a cmd. Do not write code blocks or prose."},
-                {"role": "user", "content": "Run the command: uname -a"},
+                {"role": "user", "content": "Run the command: %s" % test_cmd},
             ],
             "tools": TOOL_SCHEMA,
             "stream": False,
@@ -1002,11 +1100,30 @@ def ensure_ollama(args):
     if args.dry_run:
         warn("Ollama is NOT installed (dry-run: would install it)")
         return True
-    info("Ollama is not installed - installing with the official installer ...")
+    info("Ollama is not installed - installing ...")
+    if IS_WINDOWS:
+        # Prefer winget (built into modern Windows); fall back to the official installer.
+        if shutil.which("winget"):
+            run("winget install --id Ollama.Ollama -e --accept-source-agreements --accept-package-agreements",
+                timeout=900, capture=False)
+        else:
+            installer = os.path.join(os.environ.get("TEMP", HOME), "OllamaSetup.exe")
+            ps = ("powershell -NoProfile -Command \"Invoke-WebRequest -Uri "
+                  "'https://ollama.com/download/OllamaSetup.exe' -OutFile '%s'\"" % installer)
+            run(ps, timeout=900, capture=False)
+            if os.path.exists(installer):
+                run('"%s" /VERYSILENT /NORESTART' % installer, timeout=900, capture=False)
+        if shutil.which("ollama"):
+            ok("Ollama installed")
+            return True
+        fail("Automatic install failed. Install Ollama manually:")
+        print("   winget install --id Ollama.Ollama -e")
+        print("   or download https://ollama.com/download/windows")
+        return False
     if not shutil.which("curl"):
         fail("curl is required to install Ollama. Install curl and re-run.")
         return False
-    sudo = "" if os.geteuid() == 0 else "sudo "
+    sudo = "" if is_root() else "sudo "
     run("%ssh -c 'curl -fsSL https://ollama.com/install.sh | sh'" % sudo,
         timeout=900, capture=False)
     if shutil.which("ollama"):
@@ -1039,6 +1156,19 @@ def ensure_running(args):
         return True
     if args.dry_run:
         warn("Ollama server is not running (dry-run: would start it)")
+        return False
+    if IS_WINDOWS:
+        # Ollama on Windows usually runs as a tray app/service; try starting it.
+        for cmd in ('start "" "ollama" serve',
+                    'powershell -NoProfile -Command "Start-Process -WindowStyle Hidden ollama -ArgumentList serve"'):
+            try:
+                subprocess.Popen(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+            if wait_ollama(20):
+                ok("Ollama server is responding")
+                return True
+        fail("Could not start Ollama. Open the Ollama app or run: ollama serve")
         return False
     for cmd in ("systemctl --user start ollama",
                 "sudo systemctl start ollama"):
@@ -1115,6 +1245,22 @@ def configure_service(ctx, args):
     body = "[Service]\n" + "\n".join(
         'Environment="%s=%s"' % (k, v) for k, v in _tuning_env(ctx).items()
     ) + "\n"
+    if IS_WINDOWS:
+        # Windows Ollama runs as a tray app/service; set user env vars so the
+        # next launch picks them up, then restart the process.
+        if args.dry_run:
+            warn("Dry-run: would set Ollama user environment variables")
+            return "windows"
+        for k, v in _tuning_env(ctx).items():
+            run('setx %s "%s"' % (k, v), timeout=15)
+        run("taskkill /IM ollama.exe /F", timeout=15)
+        run("taskkill /IM ollama app.exe /F", timeout=15)
+        subprocess.Popen('start "" ollama serve', shell=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ok("Set Ollama env vars (context=%d, q8 KV cache, 1 slot)" % ctx)
+        wait_ollama(30)
+        return "windows"
+
     user_unit = os.path.join(HOME, ".config/systemd/user/ollama.service")
     if os.path.exists(user_unit):
         dropin = os.path.join(HOME, ".config/systemd/user/ollama.service.d")
@@ -1134,7 +1280,7 @@ def configure_service(ctx, args):
         if args.dry_run:
             warn("Dry-run: would write system drop-in")
             return "system"
-        sudo = "" if os.geteuid() == 0 else "sudo "
+        sudo = "" if is_root() else "sudo "
         dropin = "/etc/systemd/system/ollama.service.d"
         run("%smkdir -p %s" % (sudo, dropin))
         subprocess.run("%stee %s/10-tuning.conf >/dev/null" % (sudo, dropin),
@@ -1209,30 +1355,45 @@ PLUGIN_TEMPLATE = r'''import { exec } from "node:child_process"
 
 const MAX_OUTPUT = 8000
 const TIMEOUT_MS = 14400000
-const LOCAL_PROMPT = "__LOCAL_PROMPT__"
+const IS_WIN = process.platform === "win32"
+const SHELL = IS_WIN ? "powershell.exe" : "/bin/bash"
+const SHELL_ARGS = IS_WIN ? ["-NoProfile", "-NonInteractive", "-Command"] : ["-lc"]
 
 function blocked(cmd) {
-  return /(^|\s)rm\s+(-[a-z]*\s+)*-[a-z]*r[a-z]*\s+(-[a-z]*\s+)*\/(\s|$)/i.test(cmd)
-    || /:\(\)\s*\{.*\};?\s*:/i.test(cmd)
+  const s = String(cmd || "")
+  return /(^|\s)rm\s+(-[a-z]*\s+)*-[a-z]*r[a-z]*\s+(-[a-z]*\s+)*\/(\s|$)/i.test(s)
+    || /:\(\)\s*\{.*\};?\s*:/i.test(s)
+    || /(^|[;&|]\s*)(Remove-Item|ri|rd|del)\b[^\n;|]*\b([A-Za-z]:\\|\/)\s*($|[;&|])/i.test(s)
 }
 
 function runCommand(cmd, cwd) {
   return new Promise((resolve) => {
-    exec(cmd, { cwd, shell: "/bin/bash", timeout: TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const opts = { cwd, timeout: TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, windowsHide: true }
+    const cb = (err, stdout, stderr) => {
       const out = [stdout, stderr].filter((s) => s && s.length).join("\n").trim()
       let code = 0
       if (err) code = typeof err.code === "number" ? err.code : 1
       const body = out.length > MAX_OUTPUT ? out.slice(0, MAX_OUTPUT) + "\n...[output truncated]" : out
       resolve(`exit=${code}\n${body}`)
-    })
+    }
+    if (IS_WIN) {
+      const encoded = Buffer.from(String(cmd), "utf16le").toString("base64")
+      exec(`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${encoded}`, opts, cb)
+    } else {
+      exec(cmd, { ...opts, shell: "/bin/bash" }, cb)
+    }
   })
 }
 
-const TOOL_DESCRIPTION =
-  "Run a bash command on this computer and return its output. Use for everything: " +
-  "list (ls), read (cat), write (printf ... > file), edit (sed -i), run programs, " +
-  "install packages (apt), and disk/OS work (dd, mkfs, image writers). " +
-  "Put the full command in cmd. One command per call; read output, then continue."
+const TOOL_DESCRIPTION = IS_WIN
+  ? "Run a PowerShell command on this computer and return its output. Use for everything: " +
+    "list (Get-ChildItem), read (Get-Content), write (Set-Content), edit, run programs, " +
+    "install packages (winget/choco), and disk/OS work. " +
+    "Put the full command in cmd. One command per call; read output, then continue."
+  : "Run a bash command on this computer and return its output. Use for everything: " +
+    "list (ls), read (cat), write (printf ... > file), edit (sed -i), run programs, " +
+    "install packages (apt), and disk/OS work (dd, mkfs, image writers). " +
+    "Put the full command in cmd. One command per call; read output, then continue."
 
 const CMD_SCHEMA = {
   type: "object",
@@ -1275,7 +1436,7 @@ try {
 
 if (!isV2) {
   pluginExport = async () => {
-    const { tool } = await import("file://__TOOL_PATH__")
+    const { tool } = await import("__TOOL_URL__")
     return {
       tool: {
         run: tool({
@@ -1296,7 +1457,7 @@ if (!isV2) {
 export default pluginExport
 '''
 
-LOCAL_PROMPT = (
+LOCAL_PROMPT_POSIX = (
     "You are a local on-device agent controlling the user's computer. You must act by "
     "calling the run tool with one field cmd containing a full bash command. Never claim "
     "you ran something unless you called run. Examples: list files -> run cmd \"ls -la\"; "
@@ -1306,6 +1467,18 @@ LOCAL_PROMPT = (
     "Do one command per call, read the output, then decide the next step. Keep answers short. "
     "You are fully local; no cloud model is involved."
 )
+
+LOCAL_PROMPT_WINDOWS = (
+    "You are a local on-device agent controlling the user's computer. You must act by "
+    "calling the run tool with one field cmd containing a full PowerShell command. Never claim "
+    "you ran something unless you called run. Examples: list files -> run cmd \"Get-ChildItem\"; "
+    "read -> run cmd \"Get-Content FILE\"; write -> run cmd \"Set-Content -Path FILE -Value 'TEXT'\"; "
+    "run a program -> run cmd \"./PROGRAM.exe\"; install packages -> run cmd \"winget install PKG\". "
+    "Do one command per call, read the output, then decide the next step. Keep answers short. "
+    "You are fully local; no cloud model is involved."
+)
+
+LOCAL_PROMPT = LOCAL_PROMPT_WINDOWS if IS_WINDOWS else LOCAL_PROMPT_POSIX
 
 
 def choose_tool_path():
@@ -1319,15 +1492,22 @@ def choose_tool_path():
     return options[0]
 
 
+def _file_url(path):
+    p = os.path.abspath(path)
+    if IS_WINDOWS:
+        return "file:///" + p.replace("\\", "/")
+    return "file://" + p
+
+
 def write_plugin():
     tool_path = choose_tool_path()
     js = (PLUGIN_TEMPLATE
-          .replace("__TOOL_PATH__", tool_path)
+          .replace("__TOOL_URL__", _file_url(tool_path))
           .replace("__LOCAL_PROMPT__", LOCAL_PROMPT.replace('"', '\\"')))
     os.makedirs(os.path.dirname(PLUGIN_FILE), exist_ok=True)
-    with open(PLUGIN_FILE, "w") as fh:
+    with open(PLUGIN_FILE, "w", newline="\n") as fh:
         fh.write(js)
-    return "file://" + PLUGIN_FILE
+    return _file_url(PLUGIN_FILE)
 
 
 def configure_opencode(backend, model, ctx, out_tokens, args):
@@ -1378,6 +1558,29 @@ def configure_opencode(backend, model, ctx, out_tokens, args):
                 "question": False,
             },
             "permission": {"edit": "allow"},
+        }
+    else:
+        # Cloud models: keep build mode usable and give it real shell access.
+        desired["agent"]["build"] = {
+            "model": provider_model,
+            "tools": {
+                "bash": True, "read": True, "write": True, "edit": True,
+                "grep": True, "glob": True, "list": True,
+                "webfetch": True, "websearch": True, "task": True,
+                "todowrite": True, "lsp": False, "skill": True,
+                "question": True,
+            },
+            "permission": {"edit": "allow"},
+        }
+        desired["agent"]["plan"] = {
+            "model": provider_model,
+            "tools": {
+                "bash": True, "read": True, "write": False, "edit": False,
+                "grep": True, "glob": True, "list": True,
+                "webfetch": True, "websearch": True, "task": True,
+                "todowrite": True, "lsp": False, "skill": True,
+                "question": True,
+            },
         }
 
     merged = deep_merge(existing, desired)
@@ -1443,12 +1646,15 @@ TOOL_SCHEMA = [{
 }]
 
 SAFE_CMD = re.compile(
-    r"^(uname|pwd|ls|echo|printf|cat|whoami|id|date|true|uptime|df|free|hostname)\b"
+    r"^(uname|pwd|ls|echo|printf|cat|whoami|id|date|true|uptime|df|free|hostname|"
+    r"Get-ChildItem|Get-Location|Get-Date|Write-Output|dir|ver|hostname\.exe)\b",
+    re.I,
 )
 
 
 def tool_test(model, timeout=3600):
     last = "no attempt"
+    test_cmd = "Get-ComputerInfo | Select-Object CsName,OsName | Format-List" if IS_WINDOWS else "uname -a"
     for _attempt in range(3):
         body = {
             "model": model,
@@ -1456,7 +1662,7 @@ def tool_test(model, timeout=3600):
                 {"role": "system", "content":
                     "You are an agent controlling this computer. You MUST respond by "
                     "calling the run tool with a cmd. Do not write code blocks or prose."},
-                {"role": "user", "content": "Run the command: uname -a"},
+                {"role": "user", "content": "Run the command: %s" % test_cmd},
             ],
             "tools": TOOL_SCHEMA,
             "stream": False,
@@ -1531,8 +1737,11 @@ def clean_disk(args):
     targets = [
         os.path.join(HOME, ".cache/Raspberry Pi/Raspberry Pi Imager"),
         os.path.join(HOME, ".cache/@opencodedesktop-updater/pending"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Temp") if IS_WINDOWS else None,
     ]
     for path in targets:
+        if not path:
+            continue
         if os.path.isdir(path):
             size = dir_size(path)
             if args.dry_run:
@@ -1541,9 +1750,12 @@ def clean_disk(args):
             shutil.rmtree(path, ignore_errors=True)
             ok("Removed %s (%s)" % (path, human_bytes(size)))
     if not args.dry_run:
-        run("sudo -n apt-get clean 2>/dev/null")
-        run("sudo -n journalctl --vacuum-size=20M 2>/dev/null")
-        ok("Ran apt clean + journal vacuum (where permitted)")
+        if IS_WINDOWS:
+            run("powershell -NoProfile -Command \"Clear-RecycleBin -Force -ErrorAction SilentlyContinue\"")
+        else:
+            run("sudo -n apt-get clean 2>/dev/null")
+            run("sudo -n journalctl --vacuum-size=20M 2>/dev/null")
+        ok("Ran safe system cleanup (where permitted)")
 
 
 def prune_models(keep, args):

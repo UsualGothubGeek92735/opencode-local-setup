@@ -230,9 +230,8 @@ pyinstaller --onefile --name opencode-local-setup opencode-local-setup.py
 - Both Linux jobs build inside a Debian 11 container, so the binaries target
   glibc 2.31 instead of whatever the runner happens to ship, and the arm64 job
   runs on a native arm64 runner rather than an emulated one.
-- Each Linux binary is executed (`--list-backends` and a full `--dry-run`) right
-  after it is built, so a Linux artifact that does nothing can never be
-  published.
+- Linux and Windows binaries are executed (`--list-backends` and a full
+  `--dry-run`) after build, so broken artifacts are not published.
 - When a push to `main` succeeds, the `release` job downloads every artifact,
   adds `opencode-local-setup.py` as a universal fallback, and creates a new
   GitHub Release tagged `v0.1.<run_number>` with all archives and `.sha256`
@@ -242,6 +241,19 @@ A `.gitlab-ci.yml` fallback is included for GitLab runners. GitLab CI cannot alw
 provide the same macOS/Windows runner labels as GitHub-hosted runners.
 
 ## Updates
+
+### 2026-12-07 (Windows + all AI)
+
+- **Windows works now.** The script detects Windows RAM/CPU/disk correctly,
+  installs/starts Ollama on Windows, applies Ollama tuning via user env vars,
+  and the local `run` plugin executes PowerShell commands on Windows (bash on
+  Linux/macOS).
+- **All supported AI backends work in OpenCode desktop + terminal.** Cloud
+  providers (OpenAI, Anthropic/Claude, Google/Gemini, Groq, OpenRouter,
+  DeepSeek, Mistral, xAI, Cerebras, Together, custom OpenAI-compatible) are
+  configured with tool-calling models and usable in build mode.
+- Added backend aliases (`claude`, `gemini`, `gpt`, `grok`, etc.) and a Windows
+  CI smoke test.
 
 ### 2026-12-07
 
