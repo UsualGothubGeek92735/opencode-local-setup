@@ -1861,6 +1861,97 @@ def summary(backend, model, ctx, out_tokens, hw, service):
 # main
 # ---------------------------------------------------------------------------
 
+def install_target_path():
+    name = "opencode-local-setup.exe" if IS_WINDOWS else "opencode-local-setup"
+    if IS_WINDOWS:
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(HOME, "AppData", "Local")
+        return os.path.join(base, "Programs", "opencode-local-setup", name)
+    base = os.path.join(HOME, ".local", "bin")
+    return os.path.join(base, name)
+
+
+def current_program_path():
+    # PyInstaller frozen exe or plain script
+    if getattr(sys, "frozen", False):
+        return sys.executable
+    return os.path.abspath(__file__)
+
+
+def do_install(args):
+    src = current_program_path()
+    dst = install_target_path()
+    step(0, "Install")
+    info("Source: %s" % src)
+    info("Target: %s" % dst)
+    if args.dry_run:
+        warn("Dry-run: would install to %s" % dst)
+        return 0
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(src, dst)
+    if not IS_WINDOWS:
+        os.chmod(dst, 0o755)
+    ok("Installed to %s" % dst)
+    parent = os.path.dirname(dst)
+    path_env = os.environ.get("PATH", "")
+    if parent not in path_env.split(os.pathsep):
+        warn("%s is not on PATH." % parent)
+        if IS_WINDOWS:
+            print('   Add it: setx PATH "%PATH%;%s"' % parent)
+        else:
+            print('   Add it: echo \'export PATH="%s:$PATH"\' >> ~/.bashrc' % parent)
+    else:
+        ok("Install directory is on PATH")
+    print("   Run: %s" % os.path.basename(dst))
+    return 0
+
+
+def do_uninstall(args):
+    dst = install_target_path()
+    step(0, "Uninstall / delete")
+    targets = [dst]
+    # also remove config/plugin files created by this tool
+    for cfg_dir, cfg_file, plugin_file in config_targets():
+        targets += [plugin_file, cfg_file]
+    existing = [p for p in targets if os.path.exists(p)]
+    if not existing:
+        ok("Nothing to remove.")
+        return 0
+    info("Will remove:")
+    for p in existing:
+        print("   - %s" % p)
+    if args.dry_run:
+        warn("Dry-run: would remove the files above")
+        return 0
+    if not args.yes:
+        try:
+            ans = input("Delete these files? [y/N] ").strip().lower()
+        except EOFError:
+            ans = ""
+        if ans not in ("y", "yes"):
+            info("Cancelled.")
+            return 1
+    for p in existing:
+        try:
+            if os.path.isdir(p):
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                os.remove(p)
+            ok("Removed %s" % p)
+        except Exception as e:
+            warn("Could not remove %s: %s" % (p, e))
+    # clean empty dirs
+    for cfg_dir, _cfg_file, plugin_file in config_targets():
+        plug_dir = os.path.dirname(plugin_file)
+        for d in (plug_dir, cfg_dir):
+            try:
+                if os.path.isdir(d) and not os.listdir(d):
+                    os.rmdir(d)
+            except Exception:
+                pass
+    ok("Uninstall complete.")
+    return 0
+
+
 def parse_args():
     p = argparse.ArgumentParser(
         description="Configure OpenCode to use any supported AI (local or cloud).",
@@ -1883,6 +1974,8 @@ def parse_args():
     p.add_argument("--prune", action="store_true", help="remove Ollama models other than chosen")
     p.add_argument("--no-test", action="store_true", help="skip live tool-call self-test")
     p.add_argument("--no-fallback", action="store_true", help="do not try alternate models")
+    p.add_argument("--install", action="store_true", help="install this script/binary to a stable PATH location")
+    p.add_argument("--uninstall", "--delete", action="store_true", help="remove installed script and generated OpenCode config/plugin")
     p.add_argument("--dry-run", action="store_true", help="print actions, change nothing")
     p.add_argument("-y", "--yes", action="store_true", help="assume yes for prompts")
     return p.parse_args()
@@ -1900,6 +1993,12 @@ def main():
         banner()
         list_backends()
         return 0
+    if args.install:
+        banner()
+        return do_install(args)
+    if args.uninstall:
+        banner()
+        return do_uninstall(args)
 
     banner()
     if args.dry_run:

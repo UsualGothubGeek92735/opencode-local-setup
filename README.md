@@ -190,6 +190,8 @@ providers skip the hardware verdict because the model runs on the provider.
 | `--prune` | Remove Ollama models other than the chosen one |
 | `--no-test` | Skip the live tool-call self-test |
 | `--no-fallback` | Do not try alternate Ollama models if tools fail |
+| `--install` | Copy this script/binary to a stable location on PATH |
+| `--uninstall` / `--delete` | Remove the installed script and generated OpenCode config/plugin |
 | `--dry-run` | Print actions without changing anything |
 | `-y`, `--yes` | Assume yes for prompts |
 
@@ -241,6 +243,12 @@ A `.gitlab-ci.yml` fallback is included for GitLab runners. GitLab CI cannot alw
 provide the same macOS/Windows runner labels as GitHub-hosted runners.
 
 ## Updates
+
+### 2026-12-07 (install/delete)
+
+- Added `--install` to copy the script/binary to a stable PATH location, and
+  `--uninstall` / `--delete` to remove the installed script and generated
+  OpenCode config/plugin files.
 
 ### 2026-12-07 (Windows + all AI)
 
