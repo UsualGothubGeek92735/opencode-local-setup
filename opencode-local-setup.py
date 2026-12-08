@@ -74,6 +74,25 @@ PLUGIN_FILE = os.path.join(CONFIG_DIR, "plugin", "local-run.js")
 OLLAMA_URL = "http://127.0.0.1:11434"
 
 
+def config_targets():
+    # OpenCode terminal uses XDG (~/.config/opencode). Desktop may also read it.
+    # On Windows also write to %APPDATA%\opencode for desktop compatibility.
+    targets = [(CONFIG_DIR, CONFIG_FILE, PLUGIN_FILE)]
+    if IS_WINDOWS:
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            d = os.path.join(appdata, "opencode")
+            targets.append((d, os.path.join(d, "opencode.jsonc"), os.path.join(d, "plugin", "local-run.js")))
+    # de-dupe
+    seen = set()
+    out = []
+    for t in targets:
+        if t[0].lower() not in seen:
+            seen.add(t[0].lower())
+            out.append(t)
+    return out
+
+
 def is_root():
     if IS_WINDOWS:
         try:
@@ -1511,121 +1530,122 @@ def write_plugin():
 
 
 def configure_opencode(backend, model, ctx, out_tokens, args):
+    global PLUGIN_FILE
     local = backend["kind"] == "local"
     step(6, "Configuring OpenCode (%s)" % ("local only" if local else backend["label"]))
-    os.makedirs(CONFIG_DIR, exist_ok=True)
-    existing = {}
-    if os.path.exists(CONFIG_FILE):
-        try:
-            existing = load_jsonc_text(read_file(CONFIG_FILE))
-        except Exception as exc:  # noqa: BLE001
-            warn("Could not parse existing config (%s); writing a fresh one." % exc)
-            existing = {}
+    targets = config_targets()
+    for cfg_dir, cfg_file, plugin_file in targets:
+        os.makedirs(cfg_dir, exist_ok=True)
+        existing = {}
+        if os.path.exists(cfg_file):
+            try:
+                existing = load_jsonc_text(read_file(cfg_file))
+            except Exception as exc:  # noqa: BLE001
+                warn("Could not parse existing config (%s); writing a fresh one." % exc)
+                existing = {}
 
-    provider_id, pcfg = provider_config(backend, model, ctx, out_tokens)
-    provider_model = provider_id + "/" + model
-    desired = {
-        "model": provider_model,
-        "small_model": provider_model,
-        "default_agent": "local" if local else "build",
-        "autoupdate": False,
-        "share": "disabled",
-        "lsp": False,
-        "formatter": False,
-        "tool_output": {"max_lines": 100, "max_bytes": 4096},
-        "experimental": {"location_idle_timeout": False},
-        "provider": {provider_id: pcfg},
-        "agent": {
-            "title": {"disable": True},
-            "summary": {"disable": True},
-            "build": {"model": provider_model},
-            "plan": {"model": provider_model},
-        },
-    }
-    if local:
-        desired["agent"]["local"] = {
-            "description": "Fully local on-device agent (%s) with real shell access"
-                           % backend["label"],
-            "mode": "primary",
+        provider_id, pcfg = provider_config(backend, model, ctx, out_tokens)
+        provider_model = provider_id + "/" + model
+        desired = {
             "model": provider_model,
-            "temperature": 0,
-            "prompt": LOCAL_PROMPT,
-            "tools": {
-                "bash": True, "read": True, "write": True, "edit": True,
-                "grep": True, "glob": True, "list": True,
-                "webfetch": False, "websearch": False, "task": False,
-                "todowrite": False, "lsp": False, "skill": False,
-                "question": False,
-            },
-            "permission": {"edit": "allow"},
-        }
-    else:
-        # Cloud models: keep build mode usable and give it real shell access.
-        desired["agent"]["build"] = {
-            "model": provider_model,
-            "tools": {
-                "bash": True, "read": True, "write": True, "edit": True,
-                "grep": True, "glob": True, "list": True,
-                "webfetch": True, "websearch": True, "task": True,
-                "todowrite": True, "lsp": False, "skill": True,
-                "question": True,
-            },
-            "permission": {"edit": "allow"},
-        }
-        desired["agent"]["plan"] = {
-            "model": provider_model,
-            "tools": {
-                "bash": True, "read": True, "write": False, "edit": False,
-                "grep": True, "glob": True, "list": True,
-                "webfetch": True, "websearch": True, "task": True,
-                "todowrite": True, "lsp": False, "skill": True,
-                "question": True,
+            "small_model": provider_model,
+            "default_agent": "local" if local else "build",
+            "autoupdate": False,
+            "share": "disabled",
+            "lsp": False,
+            "formatter": False,
+            "tool_output": {"max_lines": 100, "max_bytes": 4096},
+            "experimental": {"location_idle_timeout": False},
+            "provider": {provider_id: pcfg},
+            "agent": {
+                "title": {"disable": True},
+                "summary": {"disable": True},
+                "build": {"model": provider_model},
+                "plan": {"model": provider_model},
             },
         }
-
-    merged = deep_merge(existing, desired)
-    # Keep only the chosen model in this provider (no stale entries).
-    merged.setdefault("provider", {}).setdefault(provider_id, {})["models"] = pcfg["models"]
-    if not local:
-        merged.get("agent", {}).pop("local", None)
-
-    # The run plugin is auto-discovered from ~/.config/opencode/plugin/ by
-    # both OpenCode 1.x and 2.x. Do not record a file URL in config: V2
-    # requires configured plugin paths to be directories.
-    for key in ("plugin", "plugins"):
-        entries = merged.get(key)
-        if not isinstance(entries, list):
-            continue
-        kept = []
-        for entry in entries:
-            text = entry if isinstance(entry, str) else ""
-            if isinstance(entry, dict):
-                text = entry.get("package", "")
-            if isinstance(text, str) and "local-run" in text:
-                continue
-            kept.append(entry)
-        if kept:
-            merged[key] = kept
+        if local:
+            desired["agent"]["local"] = {
+                "description": "Fully local on-device agent (%s) with real shell access"
+                               % backend["label"],
+                "mode": "primary",
+                "model": provider_model,
+                "temperature": 0,
+                "prompt": LOCAL_PROMPT,
+                "tools": {
+                    "bash": True, "read": True, "write": True, "edit": True,
+                    "grep": True, "glob": True, "list": True,
+                    "webfetch": False, "websearch": False, "task": False,
+                    "todowrite": False, "lsp": False, "skill": False,
+                    "question": False,
+                },
+                "permission": {"edit": "allow"},
+            }
         else:
-            merged.pop(key, None)
+            desired["agent"]["build"] = {
+                "model": provider_model,
+                "tools": {
+                    "bash": True, "read": True, "write": True, "edit": True,
+                    "grep": True, "glob": True, "list": True,
+                    "webfetch": True, "websearch": True, "task": True,
+                    "todowrite": True, "lsp": False, "skill": True,
+                    "question": True,
+                },
+                "permission": {"edit": "allow"},
+            }
+            desired["agent"]["plan"] = {
+                "model": provider_model,
+                "tools": {
+                    "bash": True, "read": True, "write": False, "edit": False,
+                    "grep": True, "glob": True, "list": True,
+                    "webfetch": True, "websearch": True, "task": True,
+                    "todowrite": True, "lsp": False, "skill": True,
+                    "question": True,
+                },
+            }
 
-    if args.dry_run:
-        warn("Dry-run: would write %s and %s" % (CONFIG_FILE, PLUGIN_FILE))
-        return
+        merged = deep_merge(existing, desired)
+        merged.setdefault("provider", {}).setdefault(provider_id, {})["models"] = pcfg["models"]
+        if not local:
+            merged.get("agent", {}).pop("local", None)
 
-    if os.path.exists(CONFIG_FILE):
-        backup = CONFIG_FILE + ".bak." + time.strftime("%Y%m%d-%H%M%S")
-        shutil.copy2(CONFIG_FILE, backup)
-        ok("Backed up old config -> %s" % os.path.basename(backup))
+        for key in ("plugin", "plugins"):
+            entries = merged.get(key)
+            if not isinstance(entries, list):
+                continue
+            kept = []
+            for entry in entries:
+                text = entry if isinstance(entry, str) else ""
+                if isinstance(entry, dict):
+                    text = entry.get("package", "")
+                if isinstance(text, str) and "local-run" in text:
+                    continue
+                kept.append(entry)
+            if kept:
+                merged[key] = kept
+            else:
+                merged.pop(key, None)
 
-    if local:
-        write_plugin()
-        ok("Wrote run plugin -> %s" % PLUGIN_FILE)
-    with open(CONFIG_FILE, "w") as fh:
-        json.dump(merged, fh, indent=2)
-        fh.write("\n")
-    json.load(open(CONFIG_FILE))  # validate
-    ok("Wrote valid config -> %s" % CONFIG_FILE)
+        if args.dry_run:
+            warn("Dry-run: would write %s and %s" % (cfg_file, plugin_file))
+            continue
+
+        if os.path.exists(cfg_file):
+            backup = cfg_file + ".bak." + time.strftime("%Y%m%d-%H%M%S")
+            shutil.copy2(cfg_file, backup)
+            ok("Backed up old config -> %s" % os.path.basename(backup))
+
+        if local:
+            # write plugin for this target
+            global PLUGIN_FILE
+            PLUGIN_FILE = plugin_file
+            write_plugin()
+            ok("Wrote run plugin -> %s" % plugin_file)
+        with open(cfg_file, "w") as fh:
+            json.dump(merged, fh, indent=2)
+            fh.write("\n")
+        json.load(open(cfg_file))  # validate
+        ok("Wrote valid config -> %s" % cfg_file)
 
 
 # ---------------------------------------------------------------------------
