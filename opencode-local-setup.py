@@ -42,6 +42,7 @@ Usage
   python3 opencode-local-setup.py --update               # newest GitHub release
   python3 opencode-local-setup.py --install
   python3 opencode-local-setup.py --uninstall --yes      # undo everything
+  python3 opencode-local-setup.py --menu                 # choose: setup/update/delete
   python3 opencode-local-setup.py --clean --prune --yes
 
 Options
@@ -55,6 +56,7 @@ Options
   --context N      override context length
   --output N       override max output tokens
   --target T       auto (default), opencode, cursor, or both
+  --menu           choose interactively: set up, update, or delete/restore
   --install        copy this script/binary to a stable PATH location
   --uninstall      remove the script and undo the generated OpenCode/Cursor setup
   --update         download and install the newest GitHub release of this script
@@ -2493,9 +2495,22 @@ def do_install(args):
     return 0
 
 
-def _newest_backup(path):
+def _oldest_backup(path):
     backups = sorted(glob.glob(path + ".bak.*"))
-    return backups[-1] if backups else None
+    return backups[0] if backups else None
+
+
+def interactive_menu():
+    step(0, "Menu")
+    print("   1) Set up / configure AI now")
+    print("   2) Update this program to the newest release")
+    print("   3) Delete this program and restore the previous AI setup")
+    print("   0) Quit")
+    try:
+        choice = input("Choose [1/2/3/0] (default 1): ").strip().lower()
+    except EOFError:
+        choice = ""
+    return choice
 
 
 def _remove_cursor_mcp(entry_name="local-run"):
@@ -2528,7 +2543,7 @@ def do_uninstall(args):
     for _cfg_dir, cfg_file, plugin_file in config_targets():
         if os.path.exists(plugin_file):
             actions.append(("delete", plugin_file, None))
-        backup = _newest_backup(cfg_file)
+        backup = _oldest_backup(cfg_file)
         if backup:
             actions.append(("restore", cfg_file, backup))
         elif os.path.exists(cfg_file):
@@ -2825,6 +2840,8 @@ def parse_args():
                    help="check GitHub for a newer release and exit")
     p.add_argument("--target", choices=["auto", "opencode", "cursor", "both"], default="auto",
                    help="which app to configure (default: OpenCode, plus Cursor if installed)")
+    p.add_argument("--menu", "--interactive", action="store_true", dest="menu",
+                   help="choose interactively: set up, update, or delete/restore")
     p.add_argument("--mcp-server", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--dry-run", action="store_true", help="print actions, change nothing")
     p.add_argument("-y", "--yes", action="store_true", help="assume yes for prompts")
@@ -2859,7 +2876,18 @@ def main():
         banner()
         return do_update(args)
 
-    banner()
+    if args.menu:
+        banner()
+        choice = interactive_menu()
+        if choice in ("2", "update", "u"):
+            return do_update(args)
+        if choice in ("3", "delete", "uninstall", "d"):
+            return do_uninstall(args)
+        if choice in ("0", "q", "quit", "exit"):
+            return 0
+        # "1" (or empty / unknown) continues with the normal setup below.
+    else:
+        banner()
     if args.dry_run:
         warn("DRY RUN - no changes will be made")
 
