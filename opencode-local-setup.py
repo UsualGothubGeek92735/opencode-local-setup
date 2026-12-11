@@ -17,7 +17,12 @@ What it does
   6. Write an OpenCode config (+ a `run` plugin for local backends) so the agent
      can execute real shell commands (apt, dd, mkfs, image writers, ...)
   7. Self-test: prove the model emits a real tool call and runs a command
-  8. Optionally clean safe caches and prune models that do not fit
+  8. Configure Cursor too (when installed / asked): register an MCP `run` server
+     for the Cursor agent and write a model-settings reference for new models
+  9. Optionally clean safe caches and prune models that do not fit
+
+Works on Windows 11 (and 10), Linux and macOS. `--check-update` / `--update`
+keep an installed copy current using GitHub Releases.
 
 Local backends cost nothing and stay private; cloud backends are fast but use
 API tokens. Automatic selection prefers a working local runtime, then a cloud
@@ -32,6 +37,11 @@ Usage
   python3 opencode-local-setup.py --backend custom --base-url https://api.example.com/v1 --model my-model
   python3 opencode-local-setup.py --dry-run
   python3 opencode-local-setup.py --model qwen2.5:1.5b
+  python3 opencode-local-setup.py --target both          # OpenCode + Cursor
+  python3 opencode-local-setup.py --check-update
+  python3 opencode-local-setup.py --update               # newest GitHub release
+  python3 opencode-local-setup.py --install
+  python3 opencode-local-setup.py --uninstall --yes      # undo everything
   python3 opencode-local-setup.py --clean --prune --yes
 
 Options
@@ -44,6 +54,11 @@ Options
   --api-key-env V  env var holding the key for --backend custom (default OPENAI_API_KEY)
   --context N      override context length
   --output N       override max output tokens
+  --target T       auto (default), opencode, cursor, or both
+  --install        copy this script/binary to a stable PATH location
+  --uninstall      remove the script and undo the generated OpenCode/Cursor setup
+  --update         download and install the newest GitHub release of this script
+  --check-update   check GitHub for a newer release and exit
   --clean          remove known-safe caches + vacuum apt/journal
   --prune          remove installed Ollama models other than the chosen one
   --no-test        skip the live tool-calling self-test
@@ -63,15 +78,103 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
 IS_WINDOWS = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(HOME, ".config", "opencode")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "opencode.jsonc")
 PLUGIN_FILE = os.path.join(CONFIG_DIR, "plugin", "local-run.js")
 OLLAMA_URL = "http://127.0.0.1:11434"
+
+VERSION = "0.2.0"
+REPO = "UsualGothubGeek92735/opencode-local-setup"
+RELEASES_API = "https://api.github.com/repos/%s/releases/latest" % REPO
+RELEASES_PAGE = "https://github.com/%s/releases/latest" % REPO
+USER_AGENT = "opencode-local-setup/%s" % VERSION
+
+
+def powershell():
+    """Return the best PowerShell executable (PowerShell 7 if installed)."""
+    for name in ("pwsh", "powershell", "powershell.exe"):
+        if shutil.which(name):
+            return name
+    return "powershell"
+
+
+def cursor_dir():
+    return os.path.join(HOME, ".cursor")
+
+
+def cursor_mcp_file():
+    return os.path.join(cursor_dir(), "mcp.json")
+
+
+def cursor_reference_file():
+    return os.path.join(cursor_dir(), "opencode-local-setup.md")
+
+
+def cursor_installed():
+    """True when Cursor (the editor/agent) looks installed on this machine."""
+    if os.path.isdir(cursor_dir()):
+        return True
+    if shutil.which("cursor") or shutil.which("cursor-agent"):
+        return True
+    if IS_WINDOWS:
+        for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("APPDATA")):
+            if base and (os.path.isdir(os.path.join(base, "Programs", "cursor"))
+                         or os.path.isdir(os.path.join(base, "Cursor"))):
+                return True
+    elif IS_MAC:
+        if os.path.isdir("/Applications/Cursor.app"):
+            return True
+    else:
+        if os.path.isdir(os.path.join(HOME, ".config", "Cursor")):
+            return True
+    return False
+
+
+def windows_info():
+    """Windows version details; distinguishes Windows 11 (build >= 22000)."""
+    out = {"name": platform.system() or "Windows", "version": "",
+           "build": "", "edition": "", "arch": platform.machine() or "",
+           "supported": True}
+    if not IS_WINDOWS:
+        return out
+    try:
+        import winreg
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                             r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+
+        def val(name, default=""):
+            try:
+                return str(winreg.QueryValueEx(key, name)[0])
+            except OSError:
+                return default
+
+        product = val("ProductName")
+        out["version"] = val("DisplayVersion")
+        out["edition"] = val("EditionID")
+        out["build"] = val("CurrentBuildNumber") or platform.version().split(".")[-1]
+        ubr = val("UBR")
+        if ubr:
+            out["build"] += "." + ubr
+        winreg.CloseKey(key)
+        try:
+            build_num = int(platform.version().split(".")[2])
+        except (IndexError, ValueError):
+            build_num = int((out["build"].split(".") or ["0"])[0] or 0)
+        if build_num >= 22000:
+            out["name"] = "Windows 11"
+        elif product:
+            out["name"] = product
+        out["supported"] = build_num >= 10240  # Windows 10+
+    except Exception:  # noqa: BLE001 - never crash on version probing
+        pass
+    return out
 
 
 def config_targets():
@@ -159,14 +262,39 @@ def read_file(path, default=""):
 
 
 def run(cmd, timeout=120, capture=True, check=False):
+    kwargs = {}
+    if IS_WINDOWS:
+        # Windows consoles are often cp1252/cp437; command output is usually
+        # UTF-8. Decode leniently instead of raising UnicodeDecodeError.
+        kwargs.update(text=True, encoding="utf-8", errors="replace")
+    else:
+        kwargs.update(text=True)
     try:
         return subprocess.run(
-            cmd, shell=True, text=True, timeout=timeout, check=check,
+            cmd, shell=True, timeout=timeout, check=check,
             stdout=subprocess.PIPE if capture else None,
             stderr=subprocess.PIPE if capture else None,
+            **kwargs
         )
     except Exception as exc:  # noqa: BLE001 - report, never crash the script
         return subprocess.CompletedProcess(cmd, 1, "", str(exc))
+
+
+def set_user_env(name, value):
+    """Persist a user environment variable without the setx 1024-char trap."""
+    os.environ[name] = value
+    if not IS_WINDOWS:
+        return True
+    ps = powershell()
+    safe = str(value).replace("'", "''")
+    cmd = ("%s -NoProfile -NonInteractive -Command "
+           "\"[Environment]::SetEnvironmentVariable('%s','%s','User')\""
+           % (ps, name, safe))
+    res = run(cmd, timeout=20)
+    if res.returncode == 0:
+        return True
+    run('setx %s "%s"' % (name, value), timeout=20)
+    return True
 
 
 def human_bytes(n):
@@ -205,6 +333,13 @@ def cpu_name():
         if val and not val.isdigit():
             return val
     if IS_WINDOWS:
+        # Windows 11 removed wmic from a default install, so ask PowerShell CIM
+        # first, then fall back to wmic and finally the registry.
+        out = run('%s -NoProfile -NonInteractive -Command '
+                  '"(Get-CimInstance Win32_Processor | Select-Object -First 1).Name"'
+                  % powershell(), timeout=15).stdout.strip()
+        if out:
+            return out
         try:
             out = run("wmic cpu get Name /value", timeout=10).stdout
             for line in out.splitlines():
@@ -373,14 +508,30 @@ def cpu_details():
     if IS_WINDOWS:
         logical = logical or os.cpu_count() or 1
         try:
-            out = run("wmic cpu get MaxClockSpeed,NumberOfCores /value", timeout=10).stdout
+            out = run('%s -NoProfile -NonInteractive -Command '
+                      '"Get-CimInstance Win32_Processor | Select-Object -First 1 '
+                      'MaxClockSpeed,NumberOfCores | Format-List"'
+                      % powershell(), timeout=15).stdout
             for line in out.splitlines():
-                if line.lower().startswith("maxclockspeed="):
-                    mhz = mhz or float(line.split("=", 1)[1].strip())
-                elif line.lower().startswith("numberofcores="):
-                    physical = physical or int(line.split("=", 1)[1].strip())
+                low = line.lower()
+                if low.startswith("maxclockspeed"):
+                    mhz = mhz or float(line.split(":", 1)[1].strip())
+                elif low.startswith("numberofcores"):
+                    physical = physical or int(line.split(":", 1)[1].strip())
         except Exception:
             pass
+        if mhz is None or physical is None:
+            # Older Windows 10 installs still have wmic.
+            try:
+                out = run("wmic cpu get MaxClockSpeed,NumberOfCores /value", timeout=10).stdout
+                for line in out.splitlines():
+                    low = line.lower()
+                    if low.startswith("maxclockspeed="):
+                        mhz = mhz or float(line.split("=", 1)[1].strip())
+                    elif low.startswith("numberofcores="):
+                        physical = physical or int(line.split("=", 1)[1].strip())
+            except Exception:
+                pass
         # Windows doesn't expose SIMD flags portably; assume modern x86 baseline.
         if not flags and platform.machine().lower() in ("amd64", "x86_64", "x86"):
             flags.update(["sse4_2", "avx", "avx2"])
@@ -435,6 +586,15 @@ def print_hardware(hw):
         ("Disk /", "%s free of %s" % (human_bytes(hw["disk_free"]), human_bytes(hw["disk_total"]))),
         ("GPU", "%s [%s]" % (gpu["name"], gpu["accel"])),
     ]
+    win = windows_info() if IS_WINDOWS else None
+    if win:
+        label = "%s %s" % (win["name"], ("(%s)" % win["version"]) if win["version"] else "")
+        label = label.strip()
+        if win.get("build"):
+            label += " build " + win["build"]
+        if win.get("arch"):
+            label += " " + win["arch"]
+        rows.insert(0, ("OS", label))
     if gpu["vram_mib"]:
         rows.append(("VRAM", "%d MiB" % gpu["vram_mib"]))
     width = max(len(k) for k, _ in rows)
@@ -442,6 +602,10 @@ def print_hardware(hw):
         print("   %s : %s" % (col(key.ljust(width), "dim"), val))
     if gpu.get("note"):
         print("   %s : %s" % (col("Note".ljust(width), "dim"), col(gpu["note"], "yellow")))
+    if win and not win.get("supported"):
+        warn("This Windows version is older than Windows 10; some steps may fail.")
+    if win and win.get("arch", "").lower() in ("arm64", "aarch64"):
+        info("Windows on ARM detected: Ollama support varies; a cloud backend may be faster.")
 
 
 # ---------------------------------------------------------------------------
@@ -1271,7 +1435,7 @@ def configure_service(ctx, args):
             warn("Dry-run: would set Ollama user environment variables")
             return "windows"
         for k, v in _tuning_env(ctx).items():
-            run('setx %s "%s"' % (k, v), timeout=15)
+            set_user_env(k, v)
         run("taskkill /IM ollama.exe /F", timeout=15)
         run("taskkill /IM ollama app.exe /F", timeout=15)
         subprocess.Popen('start "" ollama serve', shell=True,
@@ -1524,7 +1688,7 @@ def write_plugin():
           .replace("__TOOL_URL__", _file_url(tool_path))
           .replace("__LOCAL_PROMPT__", LOCAL_PROMPT.replace('"', '\\"')))
     os.makedirs(os.path.dirname(PLUGIN_FILE), exist_ok=True)
-    with open(PLUGIN_FILE, "w", newline="\n") as fh:
+    with open(PLUGIN_FILE, "w", newline="\n", encoding="utf-8") as fh:
         fh.write(js)
     return _file_url(PLUGIN_FILE)
 
@@ -1654,11 +1818,419 @@ def configure_opencode(backend, model, ctx, out_tokens, args):
             PLUGIN_FILE = plugin_file
             write_plugin()
             ok("Wrote run plugin -> %s" % plugin_file)
-        with open(cfg_file, "w") as fh:
+        with open(cfg_file, "w", encoding="utf-8") as fh:
             json.dump(merged, fh, indent=2)
             fh.write("\n")
         json.load(open(cfg_file))  # validate
         ok("Wrote valid config -> %s" % cfg_file)
+
+
+# ---------------------------------------------------------------------------
+# Cursor support: agent tools through MCP + model settings
+# ---------------------------------------------------------------------------
+
+MCP_PROTOCOL = "2024-11-05"
+MCP_MAX_OUTPUT = 8000
+MCP_TIMEOUT = 14400
+
+
+def _mcp_blocked(cmd):
+    s = str(cmd or "")
+    return bool(
+        re.search(r"(^|\s)rm\s+(-[a-z]*\s+)*-[a-z]*r[a-z]*\s+(-[a-z]*\s+)*/(\s|$)", s, re.I)
+        or re.search(r":\(\)\s*\{.*\};?\s*:", s)
+        or re.search(r"(^|[;&|]\s*)(Remove-Item|ri|rd|del)\b[^\n;|]*\b([A-Za-z]:\\|/)\s*($|[;&|])", s, re.I)
+    )
+
+
+def _mcp_shell(cmd):
+    if IS_WINDOWS:
+        return [powershell(), "-NoProfile", "-NonInteractive",
+                "-ExecutionPolicy", "Bypass", "-Command", cmd]
+    return ["/bin/bash", "-lc", cmd]
+
+
+def _mcp_run(cmd):
+    try:
+        res = subprocess.run(
+            _mcp_shell(cmd), capture_output=True, timeout=MCP_TIMEOUT,
+            text=True, encoding="utf-8", errors="replace")
+        out = "\n".join(part for part in (res.stdout, res.stderr) if part).strip()
+        if len(out) > MCP_MAX_OUTPUT:
+            out = out[:MCP_MAX_OUTPUT] + "\n...[output truncated]"
+        return "exit=%d\n%s" % (res.returncode, out)
+    except subprocess.TimeoutExpired:
+        return "exit=124\ntimed out after %d seconds" % MCP_TIMEOUT
+    except Exception as exc:  # noqa: BLE001
+        return "exit=1\n%s" % exc
+
+
+def _mcp_tool_description():
+    if IS_WINDOWS:
+        return ("Run a PowerShell command on this computer and return its output. "
+                "Use for everything: list (Get-ChildItem), read (Get-Content), write "
+                "(Set-Content), edit, run programs, install packages (winget/choco), and "
+                "disk/OS work. Put the full command in cmd. One command per call; read "
+                "the output, then continue.")
+    return ("Run a bash command on this computer and return its output. Use for "
+            "everything: list (ls), read (cat), write (printf ... > file), edit (sed -i), "
+            "run programs, install packages (apt), and disk/OS work (dd, mkfs, image "
+            "writers). Put the full command in cmd. One command per call; read the "
+            "output, then continue.")
+
+
+def _mcp_text(text, is_error=False):
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+def _mcp_file_read(args):
+    path = str(args.get("path") or "")
+    if not path:
+        return _mcp_text("error: path is required", is_error=True)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            data = fh.read()
+    except OSError as exc:
+        return _mcp_text("error: %s" % exc, is_error=True)
+    try:
+        offset = int(args.get("offset") or 0)
+        limit = int(args.get("limit") or 0)
+    except (TypeError, ValueError):
+        offset, limit = 0, 0
+    if offset or limit:
+        lines = data.splitlines()
+        data = "\n".join(lines[offset:offset + limit if limit else None])
+    if len(data) > MCP_MAX_OUTPUT:
+        data = data[:MCP_MAX_OUTPUT] + "\n...[output truncated]"
+    return _mcp_text(data)
+
+
+def _mcp_file_write(args):
+    path = str(args.get("path") or "")
+    content = args.get("content")
+    if not path or content is None:
+        return _mcp_text("error: path and content are required", is_error=True)
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(str(content))
+        return _mcp_text("wrote %d bytes to %s" % (len(str(content)), path))
+    except OSError as exc:
+        return _mcp_text("error: %s" % exc, is_error=True)
+
+
+def _mcp_file_edit(args):
+    path = str(args.get("path") or "")
+    old = args.get("old_string")
+    new = args.get("new_string")
+    if not path or old is None or new is None:
+        return _mcp_text("error: path, old_string and new_string are required",
+                         is_error=True)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            data = fh.read()
+    except OSError as exc:
+        return _mcp_text("error: %s" % exc, is_error=True)
+    count = data.count(old)
+    if count == 0:
+        return _mcp_text("error: old_string not found in %s" % path, is_error=True)
+    if count > 1 and not args.get("replace_all"):
+        return _mcp_text("error: old_string occurs %d times; pass replace_all=true"
+                         % count, is_error=True)
+    data = data.replace(old, new) if args.get("replace_all") else data.replace(old, new, 1)
+    try:
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(data)
+    except OSError as exc:
+        return _mcp_text("error: %s" % exc, is_error=True)
+    return _mcp_text("edited %s (%d replacement%s)" % (
+        path, count if args.get("replace_all") else 1,
+        "s" if args.get("replace_all") and count != 1 else ""))
+
+
+def _mcp_list_dir(args):
+    path = str(args.get("path") or ".")
+    try:
+        entries = sorted(os.listdir(path))
+    except OSError as exc:
+        return _mcp_text("error: %s" % exc, is_error=True)
+    lines = []
+    for name in entries[:500]:
+        full = os.path.join(path, name)
+        if os.path.isdir(full):
+            lines.append(name + "/")
+        else:
+            try:
+                lines.append("%s (%d bytes)" % (name, os.path.getsize(full)))
+            except OSError:
+                lines.append(name)
+    out = "\n".join(lines)
+    if len(entries) > 500:
+        out += "\n...[%d more entries]" % (len(entries) - 500)
+    return _mcp_text(out or "(empty directory)")
+
+
+def _mcp_tools():
+    return [
+        {
+            "name": "run",
+            "description": _mcp_tool_description(),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"cmd": {"type": "string",
+                                       "description": "The full shell command to run"}},
+                "required": ["cmd"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "read_file",
+            "description": "Read a text file from this computer.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path"},
+                    "offset": {"type": "integer", "description": "First line (0-based)"},
+                    "limit": {"type": "integer", "description": "Max lines"},
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "write_file",
+            "description": "Create or overwrite a file (parent directories are created).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path"},
+                    "content": {"type": "string", "description": "Full file content"},
+                },
+                "required": ["path", "content"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "edit_file",
+            "description": "Replace an exact string in a file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path"},
+                    "old_string": {"type": "string", "description": "Exact text to find"},
+                    "new_string": {"type": "string", "description": "Replacement text"},
+                    "replace_all": {"type": "boolean", "description": "Replace every match"},
+                },
+                "required": ["path", "old_string", "new_string"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "list_dir",
+            "description": "List the entries of a directory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "Directory path"}},
+                "additionalProperties": False,
+            },
+        },
+    ]
+
+
+def _mcp_response(msg_id, result=None, error=None):
+    out = {"jsonrpc": "2.0", "id": msg_id}
+    if error is not None:
+        out["error"] = error
+    else:
+        out["result"] = result
+    return out
+
+
+def _mcp_handle(msg):
+    method = msg.get("method") or ""
+    msg_id = msg.get("id")
+    is_notification = "id" not in msg
+    if method == "initialize":
+        requested = (msg.get("params") or {}).get("protocolVersion")
+        return _mcp_response(msg_id, {
+            "protocolVersion": requested or MCP_PROTOCOL,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "opencode-local-setup", "version": VERSION},
+        })
+    if method in ("notifications/initialized", "initialized"):
+        return None
+    if method == "ping":
+        return _mcp_response(msg_id, {})
+    if method == "tools/list":
+        return _mcp_response(msg_id, {"tools": _mcp_tools()})
+    if method == "tools/call":
+        params = msg.get("params") or {}
+        name = params.get("name")
+        cargs = params.get("arguments") or {}
+        if name == "run":
+            cmd = str(cargs.get("cmd") or "").strip()
+            if not cmd:
+                text = "exit=1\nno command provided"
+            elif _mcp_blocked(cmd):
+                text = "exit=1\nrefused: catastrophic command blocked (root wipe / fork bomb)"
+            else:
+                text = _mcp_run(cmd)
+            return _mcp_response(msg_id, {
+                "content": [{"type": "text", "text": text}],
+                "isError": not text.startswith("exit=0"),
+            })
+        handlers = {"read_file": _mcp_file_read, "write_file": _mcp_file_write,
+                    "edit_file": _mcp_file_edit, "list_dir": _mcp_list_dir}
+        handler = handlers.get(name)
+        if not handler:
+            return _mcp_response(msg_id, error={
+                "code": -32602, "message": "unknown tool: %s" % name})
+        return _mcp_response(msg_id, handler(cargs))
+    if is_notification:
+        return None
+    return _mcp_response(msg_id, error={
+        "code": -32601, "message": "method not found: %s" % method})
+
+
+def run_mcp_server():
+    """stdio MCP server: shell + file tools for Cursor's agent."""
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError as exc:
+            sys.stdout.write(json.dumps(_mcp_response(
+                None, error={"code": -32700, "message": str(exc)})) + "\n")
+            sys.stdout.flush()
+            continue
+        if isinstance(msg, list):
+            replies = [r for r in (_mcp_handle(m) for m in msg if isinstance(m, dict)) if r]
+        else:
+            reply = _mcp_handle(msg) if isinstance(msg, dict) else None
+            replies = [reply] if reply else []
+        for reply in replies:
+            sys.stdout.write(json.dumps(reply) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
+def _mcp_server_entry():
+    exe = current_program_path()
+    if getattr(sys, "frozen", False):
+        return {"command": exe, "args": ["--mcp-server"]}
+    return {"command": sys.executable, "args": [exe, "--mcp-server"]}
+
+
+def _cursor_base_and_key(backend):
+    if backend["kind"] == "cloud":
+        base = (backend.get("api_url") or "").rstrip("/")
+        key = "$%s" % backend.get("env")
+        return base, key
+    base = backend_url(backend, "/v1")
+    key = backend.get("api_key")
+    if not key or key == "none":
+        key = "ollama" if backend["id"] == "ollama" else "none"
+    return base, key
+
+
+def _cursor_reference_text(backend, model, ctx, out_tokens, mcp_file):
+    base, key = _cursor_base_and_key(backend)
+    lines = [
+        "# Cursor + opencode-local-setup",
+        "",
+        "Generated by opencode-local-setup %s on %s." % (
+            VERSION, time.strftime("%Y-%m-%d %H:%M")),
+        "",
+        "Cursor is configured to use the model this script set up",
+        "(%s: %s), not a Cursor-hosted model." % (backend["label"], model),
+        "",
+        "## Agent tool (MCP)",
+        "",
+        "`%s` registers the `local-run` MCP server." % mcp_file,
+        "",
+        "1. Restart Cursor (or run \"Developer: Reload Window\").",
+        "2. Open Cursor Settings -> Tools & MCP and enable **local-run**.",
+        "3. In Agent mode the model can call `run` (shell), `read_file`,",
+        "   `write_file`, `edit_file` and `list_dir` on this computer.",
+        "",
+        "## Point Cursor at the model (required)",
+        "",
+        "Cursor Settings -> Models:",
+        "",
+        "| Field | Value |",
+        "| --- | --- |",
+        "| Provider | %s |" % backend["label"],
+        "| Model | `%s` |" % model,
+        "| Context | %d tokens (output %d) |" % (ctx, out_tokens),
+    ]
+    if base:
+        lines.append("| Override OpenAI Base URL | `%s` |" % base)
+    if key:
+        lines.append("| OpenAI API key | `%s` |" % key)
+    lines += [
+        "",
+        "Turn ON the OpenAI-compatible override and enter the values above,",
+        "then disable/ignore Cursor's built-in models for this workspace.",
+    ]
+    if backend["kind"] == "local":
+        lines.append("The model runs locally through %s, so no Cursor model credits are used."
+                     % backend["label"])
+    else:
+        lines.append("Cursor calls %s with your API key, not a Cursor-hosted model."
+                     % backend["label"])
+    lines.append("")
+    return "\n".join(lines)
+
+
+def configure_cursor(backend, model, ctx, out_tokens, args):
+    step(7, "Configuring Cursor (agent + models)")
+    mcp_file = cursor_mcp_file()
+    ref_file = cursor_reference_file()
+    existing = {}
+    if os.path.exists(mcp_file):
+        try:
+            existing = load_jsonc_text(read_file(mcp_file))
+        except Exception as exc:  # noqa: BLE001
+            warn("Could not parse %s (%s); writing a fresh one." % (mcp_file, exc))
+            existing = {}
+    if not isinstance(existing, dict):
+        existing = {}
+    servers = existing.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {}
+        existing["mcpServers"] = servers
+    servers["local-run"] = _mcp_server_entry()
+    if args.dry_run:
+        warn("Dry-run: would write %s and %s" % (mcp_file, ref_file))
+        return
+    os.makedirs(cursor_dir(), exist_ok=True)
+    if os.path.exists(mcp_file):
+        backup = mcp_file + ".bak." + time.strftime("%Y%m%d-%H%M%S")
+        shutil.copy2(mcp_file, backup)
+        ok("Backed up old Cursor MCP config -> %s" % os.path.basename(backup))
+    with open(mcp_file, "w", encoding="utf-8") as fh:
+        json.dump(existing, fh, indent=2)
+        fh.write("\n")
+    ok("Wrote Cursor MCP server (agent tools) -> %s" % mcp_file)
+    with open(ref_file, "w", encoding="utf-8") as fh:
+        fh.write(_cursor_reference_text(backend, model, ctx, out_tokens, mcp_file))
+    ok("Wrote Cursor model notes -> %s" % ref_file)
+
+
+def resolve_targets(args):
+    choice = (getattr(args, "target", None) or "auto").lower()
+    if choice == "both":
+        return ["opencode", "cursor"]
+    if choice in ("opencode", "cursor"):
+        return [choice]
+    targets = ["opencode"]
+    if cursor_installed():
+        targets.append("cursor")
+    return targets
 
 
 # ---------------------------------------------------------------------------
@@ -1823,7 +2395,8 @@ def prune_models(keep, args):
 # summary
 # ---------------------------------------------------------------------------
 
-def summary(backend, model, ctx, out_tokens, hw, service):
+def summary(backend, model, ctx, out_tokens, hw, service, targets=None):
+    targets = targets or ["opencode"]
     step(9, "Done")
     print("   %s %s" % (col("Provider  :", "dim"), backend["label"]))
     print("   %s %s" % (col("Model     :", "dim"), model))
@@ -1832,6 +2405,9 @@ def summary(backend, model, ctx, out_tokens, hw, service):
         print("   %s %s" % (col("Service   :", "dim"),
                             service or "external server (not managed)"))
     print("   %s %s" % (col("Config    :", "dim"), CONFIG_FILE))
+    if "cursor" in targets:
+        print("   %s %s" % (col("Cursor MCP:", "dim"), cursor_mcp_file()))
+        print("   %s %s" % (col("Cursor doc:", "dim"), cursor_reference_file()))
     if backend["kind"] == "local":
         print("   %s %s" % (col("Run tool  :", "dim"), PLUGIN_FILE))
         print("   %s none - everything runs locally via %s" % (
@@ -1843,12 +2419,21 @@ def summary(backend, model, ctx, out_tokens, hw, service):
     print(col("   Next steps:", "bold"))
     print("   1. Fully QUIT and reopen the OpenCode desktop app (reloads the config).")
     print("   2. In the model picker choose: %s -> %s" % (backend["label"], model))
+    nxt = 3
     if backend["kind"] == "local":
-        print("   3. Use the 'local' agent for system work; it has the run tool.")
+        print("   %d. Use the 'local' agent for system work; it has the run tool." % nxt)
+        nxt += 1
         if hw["swap_free"] * 2 < hw["swap_total"]:
-            print("   4. Reboot once to clear swap before a long session.")
+            print("   %d. Reboot once to clear swap before a long session." % nxt)
     else:
-        print("   3. Keep your API key in %s (the config references it)." % backend.get("env"))
+        print("   %d. Keep your API key in %s (the config references it)." % (nxt, backend.get("env")))
+        nxt += 1
+    if "cursor" in targets:
+        print("   %d. Cursor: Settings -> Models, enable the OpenAI-compatible override," % nxt)
+        print("      Base URL = %s, key = %s, model = %s" % (
+            _cursor_base_and_key(backend)[0] or "<provider URL>",
+            _cursor_base_and_key(backend)[1] or "<key>", model))
+        print("      Then Settings -> Tools & MCP -> enable 'local-run' and restart Cursor.")
     print()
     if backend["kind"] == "local":
         if hw["swap_free"] * 2 < hw["swap_total"]:
@@ -1896,7 +2481,10 @@ def do_install(args):
     if parent not in path_env.split(os.pathsep):
         warn("%s is not on PATH." % parent)
         if IS_WINDOWS:
-            print('   Add it: setx PATH "%PATH%;%s"' % parent)
+            print('   Add it (current session): $env:Path += ";%s"' % parent)
+            print('   Add it (persistent, PowerShell):')
+            print('   [Environment]::SetEnvironmentVariable("Path", '
+                  '[Environment]::GetEnvironmentVariable("Path","User") + ";%s", "User")' % parent)
         else:
             print('   Add it: echo \'export PATH="%s:$PATH"\' >> ~/.bashrc' % parent)
     else:
@@ -1905,40 +2493,97 @@ def do_install(args):
     return 0
 
 
+def _newest_backup(path):
+    backups = sorted(glob.glob(path + ".bak.*"))
+    return backups[-1] if backups else None
+
+
+def _remove_cursor_mcp(entry_name="local-run"):
+    path = cursor_mcp_file()
+    if not os.path.exists(path):
+        return False
+    try:
+        data = load_jsonc_text(read_file(path))
+    except Exception:  # noqa: BLE001
+        return False
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if not isinstance(servers, dict) or entry_name not in servers:
+        return False
+    del servers[entry_name]
+    if servers:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+    else:
+        os.remove(path)
+    return True
+
+
 def do_uninstall(args):
-    dst = install_target_path()
     step(0, "Uninstall / delete")
-    targets = [dst]
-    # also remove config/plugin files created by this tool
-    for cfg_dir, cfg_file, plugin_file in config_targets():
-        targets += [plugin_file, cfg_file]
-    existing = [p for p in targets if os.path.exists(p)]
-    if not existing:
+    actions = []  # (kind, path, extra)
+    dst = install_target_path()
+    if os.path.exists(dst):
+        actions.append(("delete", dst, None))
+    for _cfg_dir, cfg_file, plugin_file in config_targets():
+        if os.path.exists(plugin_file):
+            actions.append(("delete", plugin_file, None))
+        backup = _newest_backup(cfg_file)
+        if backup:
+            actions.append(("restore", cfg_file, backup))
+        elif os.path.exists(cfg_file):
+            actions.append(("delete", cfg_file, None))
+    ref = cursor_reference_file()
+    if os.path.exists(ref):
+        actions.append(("delete", ref, None))
+    if os.path.exists(cursor_mcp_file()):
+        actions.append(("cursor-mcp", cursor_mcp_file(), None))
+
+    apt_path = "/usr/bin/opencode-local-setup"
+    apt_installed = (not IS_WINDOWS and os.path.exists(apt_path)
+                     and run("dpkg -s opencode-local-setup").returncode == 0)
+    if not actions and not apt_installed:
         ok("Nothing to remove.")
         return 0
-    info("Will remove:")
-    for p in existing:
-        print("   - %s" % p)
+    info("Will undo the setup:")
+    for kind, path, extra in actions:
+        if kind == "restore":
+            print("   - restore %s from %s" % (path, os.path.basename(extra)))
+        elif kind == "cursor-mcp":
+            print("   - remove the local-run MCP entry from %s" % path)
+        else:
+            print("   - remove %s" % path)
+    if apt_installed:
+        info("The apt package is installed; remove it with: sudo apt remove opencode-local-setup")
     if args.dry_run:
-        warn("Dry-run: would remove the files above")
+        warn("Dry-run: would undo the items above")
         return 0
     if not args.yes:
         try:
-            ans = input("Delete these files? [y/N] ").strip().lower()
+            ans = input("Delete/restore these files? [y/N] ").strip().lower()
         except EOFError:
             ans = ""
         if ans not in ("y", "yes"):
             info("Cancelled.")
             return 1
-    for p in existing:
+    for kind, path, extra in actions:
         try:
-            if os.path.isdir(p):
-                shutil.rmtree(p, ignore_errors=True)
+            if kind == "restore":
+                shutil.copy2(extra, path)
+                os.remove(extra)
+                ok("Restored %s" % path)
+                continue
+            if kind == "cursor-mcp":
+                if _remove_cursor_mcp():
+                    ok("Removed local-run MCP entry")
+                continue
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
             else:
-                os.remove(p)
-            ok("Removed %s" % p)
-        except Exception as e:
-            warn("Could not remove %s: %s" % (p, e))
+                os.remove(path)
+            ok("Removed %s" % path)
+        except Exception as exc:  # noqa: BLE001
+            warn("Could not undo %s: %s" % (path, exc))
     # clean empty dirs
     for cfg_dir, _cfg_file, plugin_file in config_targets():
         plug_dir = os.path.dirname(plugin_file)
@@ -1948,15 +2593,212 @@ def do_uninstall(args):
                     os.rmdir(d)
             except Exception:
                 pass
-    ok("Uninstall complete.")
+    ok("Uninstall complete - the generated setup is gone.")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# updates: reinstall the newest GitHub release of this script
+# ---------------------------------------------------------------------------
+
+def version_tuple(text):
+    nums = re.findall(r"\d+", text or "")[:3]
+    while len(nums) < 3:
+        nums.append("0")
+    return tuple(int(n) for n in nums)
+
+
+def latest_release(timeout=15):
+    req = urllib.request.Request(RELEASES_API, headers={
+        "User-Agent": USER_AGENT,
+        "Accept": "application/vnd.github+json",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.load(resp)
+
+
+def check_update():
+    step(0, "Update check")
+    info("Installed version: %s" % VERSION)
+    try:
+        rel = latest_release()
+    except Exception as exc:  # noqa: BLE001
+        fail("Could not reach GitHub: %s" % exc)
+        info("Check manually: %s" % RELEASES_PAGE)
+        return 1
+    tag = rel.get("tag_name") or "?"
+    if version_tuple(tag) > version_tuple(VERSION):
+        warn("Newer release available: %s" % tag)
+        info("Update with: %s --update" % os.path.basename(current_program_path()))
+    else:
+        ok("You are on the newest release (%s)." % tag)
+    return 0
+
+
+def _platform_asset(assets):
+    names = [a.get("name") or "" for a in assets]
+    if not getattr(sys, "frozen", False):
+        # Source installs always update from the universal Python file.
+        if "opencode-local-setup.py" in names:
+            return "opencode-local-setup.py"
+    machine = platform.machine().lower()
+    if IS_WINDOWS:
+        wanted = ["windows-x86_64"]
+    elif IS_MAC:
+        try:
+            major = int(platform.mac_ver()[0].split(".")[0])
+        except (ValueError, IndexError):
+            major = 0
+        arch = "arm64" if machine in ("arm64", "aarch64") else "intel"
+        wanted = ["macos-%d-%s" % (major, arch), "macos-15-%s" % arch,
+                  "macos-26-%s" % arch, "macos-%s" % arch]
+    else:
+        arch = "arm64" if machine in ("aarch64", "arm64") else "x86_64"
+        wanted = ["linux-%s" % arch]
+    for key in wanted:
+        for name in names:
+            if key in name and not name.endswith(".sha256"):
+                return name
+    return None
+
+
+def _sha256_file(path):
+    import hashlib
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _expected_sha(assets, asset_name):
+    candidates = [asset_name + ".sha256"]
+    if "." in asset_name:
+        candidates.append(asset_name.rsplit(".", 1)[0] + ".sha256")
+    for asset in assets:
+        if asset.get("name") in candidates and asset.get("browser_download_url"):
+            try:
+                req = urllib.request.Request(asset["browser_download_url"],
+                                             headers={"User-Agent": USER_AGENT})
+                text = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001
+                return None
+            for token in text.split():
+                if re.fullmatch(r"[0-9a-fA-F]{64}", token):
+                    return token.lower()
+    return None
+
+
+def _download(url, dest):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as fh:
+        shutil.copyfileobj(resp, fh)
+    return dest
+
+
+def _extract_asset(path, workdir):
+    root = os.path.abspath(workdir)
+    if path.endswith(".zip"):
+        import zipfile
+        with zipfile.ZipFile(path) as zf:
+            for member in zf.namelist():
+                target = os.path.abspath(os.path.join(root, member))
+                if target == root or target.startswith(root + os.sep):
+                    zf.extract(member, root)
+    elif path.endswith((".tar.gz", ".tgz")):
+        import tarfile
+        with tarfile.open(path, "r:gz") as tf:
+            for member in tf.getmembers():
+                target = os.path.abspath(os.path.join(root, member.name))
+                if target == root or target.startswith(root + os.sep):
+                    tf.extract(member, root)
+    else:
+        return path
+    for base, _dirs, files in os.walk(root):
+        for name in files:
+            if name.startswith("opencode-local-setup"):
+                return os.path.join(base, name)
+    return None
+
+
+def do_update(args):
+    step(0, "Update")
+    info("Installed version: %s" % VERSION)
+    try:
+        rel = latest_release()
+    except Exception as exc:  # noqa: BLE001
+        fail("Could not reach GitHub: %s" % exc)
+        info("Download manually: %s" % RELEASES_PAGE)
+        return 1
+    tag = rel.get("tag_name") or ""
+    if version_tuple(tag) <= version_tuple(VERSION):
+        ok("Already up to date (%s)." % (tag or VERSION))
+        return 0
+    assets = rel.get("assets") or []
+    name = _platform_asset(assets)
+    asset = next((a for a in assets if a.get("name") == name), None)
+    if not asset or not asset.get("browser_download_url"):
+        fail("No release asset matches this platform.")
+        info("See %s" % RELEASES_PAGE)
+        return 1
+    info("Newest release: %s (%s)" % (tag, name))
+    if args.dry_run:
+        warn("Dry-run: would download and install %s" % name)
+        return 0
+    installed = install_target_path()
+    dest = installed if os.path.exists(installed) else current_program_path()
+    if not IS_WINDOWS and os.path.abspath(dest).startswith("/usr/"):
+        warn("This copy is managed by apt (%s)." % dest)
+        info("Update with: sudo apt update && sudo apt upgrade opencode-local-setup")
+        return 1
+    workdir = tempfile.mkdtemp(prefix="opencode-update-")
+    try:
+        info("Downloading ...")
+        downloaded = _download(asset["browser_download_url"],
+                               os.path.join(workdir, name))
+        expected = _expected_sha(assets, name)
+        if expected:
+            actual = _sha256_file(downloaded)
+            if actual != expected:
+                fail("SHA-256 mismatch for %s (got %s)" % (name, actual[:12]))
+                return 1
+            ok("SHA-256 verified")
+        else:
+            warn("No checksum published for %s; skipping verification." % name)
+        new_file = _extract_asset(downloaded, workdir) if getattr(sys, "frozen", False) else downloaded
+        if not new_file or not os.path.exists(new_file):
+            fail("Could not find the program inside %s" % name)
+            return 1
+        if os.path.exists(dest):
+            backup = dest + ".bak." + time.strftime("%Y%m%d-%H%M%S")
+            shutil.copy2(dest, backup)
+            ok("Backed up old version -> %s" % os.path.basename(backup))
+        if IS_WINDOWS and getattr(sys, "frozen", False) \
+                and os.path.abspath(dest) == os.path.abspath(current_program_path()):
+            old = dest + ".old." + time.strftime("%Y%m%d-%H%M%S")
+            os.replace(dest, old)
+            info("Running exe moved to %s (it can be deleted later)." % os.path.basename(old))
+        shutil.copy2(new_file, dest)
+        if not IS_WINDOWS:
+            os.chmod(dest, 0o755)
+        ok("Updated %s to %s" % (dest, tag))
+        if IS_WINDOWS and getattr(sys, "frozen", False):
+            info("Restart the program to use the new version.")
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        fail("Update failed: %s" % exc)
+        info("Download manually: %s" % RELEASES_PAGE)
+        return 1
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def parse_args():
     p = argparse.ArgumentParser(
         description="Configure OpenCode to use any supported AI (local or cloud).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=__doc__.split("Usage\n-----", 1)[-1] if "Usage\n-----" in __doc__ else None,
+        epilog=__doc__.split("Options\n-------", 1)[0].split("Usage\n-----", 1)[-1]
+        if "Usage\n-----" in __doc__ else None,
     )
     p.add_argument("--backend", help="force a backend/provider (see --list-backends)")
     p.add_argument("--list-backends", action="store_true",
@@ -1975,7 +2817,15 @@ def parse_args():
     p.add_argument("--no-test", action="store_true", help="skip live tool-call self-test")
     p.add_argument("--no-fallback", action="store_true", help="do not try alternate models")
     p.add_argument("--install", action="store_true", help="install this script/binary to a stable PATH location")
-    p.add_argument("--uninstall", "--delete", action="store_true", help="remove installed script and generated OpenCode config/plugin")
+    p.add_argument("--uninstall", "--delete", action="store_true",
+                   help="remove the script and undo the generated OpenCode/Cursor setup")
+    p.add_argument("--update", action="store_true",
+                   help="download and install the newest GitHub release of this script")
+    p.add_argument("--check-update", action="store_true",
+                   help="check GitHub for a newer release and exit")
+    p.add_argument("--target", choices=["auto", "opencode", "cursor", "both"], default="auto",
+                   help="which app to configure (default: OpenCode, plus Cursor if installed)")
+    p.add_argument("--mcp-server", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--dry-run", action="store_true", help="print actions, change nothing")
     p.add_argument("-y", "--yes", action="store_true", help="assume yes for prompts")
     return p.parse_args()
@@ -1983,6 +2833,9 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.mcp_server:
+        # Cursor launches this as a stdio MCP server: stdout must stay clean.
+        return run_mcp_server()
     if args.base_url:
         os.environ["OPENAI_BASE_URL"] = args.base_url
     if args.api_key_env:
@@ -1999,6 +2852,12 @@ def main():
     if args.uninstall:
         banner()
         return do_uninstall(args)
+    if args.check_update:
+        banner()
+        return check_update()
+    if args.update:
+        banner()
+        return do_update(args)
 
     banner()
     if args.dry_run:
@@ -2105,7 +2964,11 @@ def main():
                 warn("%s: %s" % (model, res.get("error")))
             report_tool_test(res)
 
-    configure_opencode(backend, model, ctx, out_tokens, args)
+    targets = resolve_targets(args)
+    if "opencode" in targets:
+        configure_opencode(backend, model, ctx, out_tokens, args)
+    if "cursor" in targets:
+        configure_cursor(backend, model, ctx, out_tokens, args)
 
     if args.clean:
         clean_disk(args)
@@ -2115,7 +2978,7 @@ def main():
         else:
             info("Pruning is only supported for Ollama; skipping.")
 
-    summary(backend, model, ctx, out_tokens, hw, service)
+    summary(backend, model, ctx, out_tokens, hw, service, targets)
     return 0
 
 

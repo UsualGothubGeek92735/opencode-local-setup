@@ -33,6 +33,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Stamp version (Unix)
+        if: runner.os != 'Windows'
+        run: sed -i "s/^VERSION = .*/VERSION = \"0.2.${GITHUB_RUN_NUMBER}\"/" opencode-local-setup.py
+
+      - name: Stamp version (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $v = "0.2.$env:GITHUB_RUN_NUMBER"
+          (Get-Content opencode-local-setup.py) -replace '^VERSION = .*', "VERSION = `"$v`"" |
+            Set-Content opencode-local-setup.py
+
       - uses: actions/setup-python@v5
         if: runner.os != 'Linux'
         with:
@@ -109,9 +121,32 @@ jobs:
             opencode-local-setup-*.sha256
           if-no-files-found: error
 
+  deb:
+    name: debian-package
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stamp version
+        run: sed -i "s/^VERSION = .*/VERSION = \"0.2.${GITHUB_RUN_NUMBER}\"/" opencode-local-setup.py
+
+      - name: Build .deb and local apt repository
+        run: |
+          set -euo pipefail
+          ./packaging/build-deb.sh
+          ./packaging/make-apt-repo.sh
+          dpkg-deb -I dist/*.deb
+
+      - name: Upload Debian package
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian-package
+          path: dist/*.deb
+          if-no-files-found: error
+
   release:
     name: release
-    needs: build
+    needs: [build, deb]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -131,7 +166,8 @@ jobs:
       - name: Attach universal source fallback
         run: |
           set -euo pipefail
-          cp opencode-local-setup.py release-assets/
+          sed "s/^VERSION = .*/VERSION = \"0.2.${GITHUB_RUN_NUMBER}\"/" \
+            opencode-local-setup.py > release-assets/opencode-local-setup.py
 
       - name: Create GitHub release
         env:
@@ -139,7 +175,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          TAG="v0.1.${GITHUB_RUN_NUMBER}"
+          TAG="v0.2.${GITHUB_RUN_NUMBER}"
           TITLE="Build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})"
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists; skipping."

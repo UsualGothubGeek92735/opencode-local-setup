@@ -1,13 +1,20 @@
 # opencode-local-setup
 
-One-shot setup that makes [OpenCode](https://opencode.ai) work with almost any AI:
-local runtimes or cloud APIs. It detects your hardware, picks a model that fits,
-tunes the runtime, writes a valid OpenCode config, and proves the model can run a
-real shell command.
+One-shot setup that makes [OpenCode](https://opencode.ai) - and
+[Cursor](https://cursor.com)'s agent - work with almost any AI: local runtimes
+or cloud APIs. It detects your hardware, picks a model that fits, tunes the
+runtime, writes valid OpenCode/Cursor configuration, and proves the model can
+run a real shell command.
 
 - **Local = free and private** (Ollama, llama.cpp, LM Studio, vLLM, LocalAI, Jan, ...)
 - **Cloud = fast, uses API credits** (OpenAI, Anthropic, Google, Groq, OpenRouter, DeepSeek, ...)
 - **Anything else** that speaks the OpenAI API works through the `custom` backend.
+- **Cursor** is pointed at the same model (Ollama by default) and gets an MCP
+  server with `run`, `read_file`, `write_file`, `edit_file` and `list_dir`, so
+  the local model can do real work on your computer.
+- **Windows 11** (and 10), Linux and macOS are supported. `--update` installs the
+  newest GitHub release, `--uninstall` puts everything back, and Linux users can
+  install the `.deb` with `sudo apt install`.
 
 ## Download prebuilt binaries
 
@@ -22,6 +29,7 @@ Every push to `main` automatically builds and publishes a new GitHub Release wit
 | macOS 15 | Apple Silicon | `opencode-local-setup-macos-15-arm64.tar.gz` |
 | macOS 26 | Intel | `opencode-local-setup-macos-26-intel.tar.gz` |
 | macOS 26 | Apple Silicon | `opencode-local-setup-macos-26-arm64.tar.gz` |
+| Debian/Ubuntu | any | `opencode-local-setup_<version>_all.deb` |
 | Any | any | `opencode-local-setup.py` (run from source, no dependencies) |
 
 Each archive has a matching `.sha256` file. Get the latest release here:
@@ -92,6 +100,49 @@ OpenCode config.
 2. Run `opencode-local-setup.exe` from PowerShell or Terminal.
 3. Verify with `Get-FileHash .\opencode-local-setup-windows-x86_64.zip -Algorithm SHA256`
    and compare it with the `.sha256` file.
+
+### Windows 11
+
+Windows 11 is fully supported (Windows 10 too). The script:
+
+- uses PowerShell/CIM instead of `wmic`, which Windows 11 no longer ships by default;
+- decodes command output as UTF-8 instead of the legacy console code page;
+- writes user environment variables with `[Environment]::SetEnvironmentVariable`
+  instead of `setx` (which silently truncates `PATH` at 1024 characters);
+- configures both `%USERPROFILE%\.config\opencode` and `%APPDATA%\opencode`;
+- detects Windows 11 by build number (>= 22000) and warns on unsupported versions
+  or on Windows on ARM, where Ollama support varies.
+
+### Debian / Ubuntu package
+
+Build or download `opencode-local-setup_<version>_all.deb`, then:
+
+```bash
+sudo apt install ./opencode-local-setup_0.2.0_all.deb
+opencode-local-setup
+```
+
+The package installs `/usr/bin/opencode-local-setup` and depends on `python3`.
+Because apt manages that copy, `--update` tells you to use apt instead.
+
+To get updates with apt, build the small local repository and add it once:
+
+```bash
+./packaging/build-deb.sh
+./packaging/make-apt-repo.sh
+sudo cp dist/apt/sources.list /etc/apt/sources.list.d/opencode-local-setup.list
+sudo apt update
+sudo apt install opencode-local-setup
+```
+
+Later, after a newer `.deb` is published in that repository:
+
+```bash
+sudo apt update && sudo apt upgrade opencode-local-setup
+```
+
+(`apt update` only refreshes the package index; `apt upgrade` installs the new
+version.) Remove it with `sudo apt remove opencode-local-setup`.
 
 ## Quick start
 
@@ -186,12 +237,15 @@ providers skip the hardware verdict because the model runs on the provider.
 | `--api-key-env VAR` | Environment variable holding the `custom` key |
 | `--context N` | Override context length |
 | `--output N` | Override maximum output tokens |
+| `--target T` | `auto` (default), `opencode`, `cursor`, or `both` |
 | `--clean` | Remove known-safe caches and vacuum apt/journal logs |
 | `--prune` | Remove Ollama models other than the chosen one |
 | `--no-test` | Skip the live tool-call self-test |
 | `--no-fallback` | Do not try alternate Ollama models if tools fail |
 | `--install` | Copy this script/binary to a stable location on PATH |
-| `--uninstall` / `--delete` | Remove the installed script and generated OpenCode config/plugin |
+| `--uninstall` / `--delete` | Remove the script and undo the generated setup |
+| `--update` | Download and install the newest GitHub release |
+| `--check-update` | Check GitHub for a newer release and exit |
 | `--dry-run` | Print actions without changing anything |
 | `-y`, `--yes` | Assume yes for prompts |
 
@@ -200,8 +254,38 @@ providers skip the hardware verdict because the model runs on the provider.
 - OpenCode config at `~/.config/opencode/opencode.jsonc` (backed up before changes).
 - For local backends, a `run` plugin at `~/.config/opencode/plugin/local-run.js`
   that gives small models a reliable shell-command tool.
+- When Cursor is installed (or with `--target cursor`/`both`): `~/.cursor/mcp.json`
+  registers the `local-run` MCP server, and `~/.cursor/opencode-local-setup.md`
+  records the Ollama base URL, key and model to enable in Cursor's Models settings.
 - Ollama tuning for low-memory CPUs: context size, quantized KV cache, one slot.
 - No cloud keys are written into the config; it references `{env:...}` instead.
+
+## Cursor
+
+Cursor is pointed at the same model as OpenCode - the Ollama model by default -
+instead of a Cursor-hosted model:
+
+1. The script registers a `local-run` MCP server in `~/.cursor/mcp.json`.
+2. It writes `~/.cursor/opencode-local-setup.md` with the exact values.
+3. In Cursor: **Settings -> Models**, enable the OpenAI-compatible override and
+   enter Base URL `http://127.0.0.1:11434/v1`, API key `ollama`, and the model
+   name this script picked.
+4. **Settings -> Tools & MCP**, enable `local-run`, then restart Cursor.
+
+The local model can now call `run` (shell), `read_file`, `write_file`,
+`edit_file` and `list_dir` - the same kind of computer access Cursor's own agent
+has - without Cursor model credits. `--target cursor` configures only Cursor;
+`--target both` configures OpenCode and Cursor.
+
+## Updating and removing
+
+- `--check-update` compares the installed version with the newest GitHub release.
+- `--update` downloads the matching release asset, verifies its SHA-256 when one
+  is published, backs up the old copy, and installs the new one. A copy managed
+  by apt is left alone (use `sudo apt update && sudo apt upgrade`).
+- `--uninstall` removes the installed copy, restores the newest backed-up
+  OpenCode config, removes the generated plugin and Cursor MCP entry, and tells
+  you if an apt package still needs `sudo apt remove opencode-local-setup`.
 
 ## Security
 
@@ -234,15 +318,40 @@ pyinstaller --onefile --name opencode-local-setup opencode-local-setup.py
   runs on a native arm64 runner rather than an emulated one.
 - Linux and Windows binaries are executed (`--list-backends` and a full
   `--dry-run`) after build, so broken artifacts are not published.
+- A `debian-package` job builds the `.deb` and a local apt repository on every
+  run, so the package is attached to the release as well.
 - When a push to `main` succeeds, the `release` job downloads every artifact,
   adds `opencode-local-setup.py` as a universal fallback, and creates a new
-  GitHub Release tagged `v0.1.<run_number>` with all archives and `.sha256`
-  files attached.
+  GitHub Release tagged `v0.2.<run_number>` with all archives, the `.deb` and
+  `.sha256` files attached.
 
 A `.gitlab-ci.yml` fallback is included for GitLab runners. GitLab CI cannot always
 provide the same macOS/Windows runner labels as GitHub-hosted runners.
 
 ## Updates
+
+### 2026-12-10 (Cursor, Windows 11, updates, apt package)
+
+- **Cursor support.** `--target cursor` (or automatic when Cursor is installed)
+  registers a `local-run` MCP server in `~/.cursor/mcp.json` and writes
+  `~/.cursor/opencode-local-setup.md`. Cursor is pointed at the configured model
+  (Ollama by default) instead of a Cursor-hosted model. The MCP server exposes
+  `run`, `read_file`, `write_file`, `edit_file` and `list_dir`, so the local
+  Ollama model can do real work on the computer just like Cursor's agent.
+- **Windows 11.** PowerShell/CIM replaces `wmic` (removed from Windows 11),
+  command output is decoded as UTF-8, user environment variables use
+  `[Environment]::SetEnvironmentVariable` instead of `setx`, and the script
+  detects Windows 11 by build number and warns on unsupported versions or ARM.
+- **Updates.** `--check-update` and `--update` use GitHub Releases, verify the
+  published SHA-256, back up the old copy and install the new one.
+- **Clean removal.** `--uninstall` now restores the newest OpenCode config
+  backup, removes the Cursor MCP entry and reference file, and points out an
+  apt-managed copy.
+- **Linux package.** `packaging/build-deb.sh` builds a `.deb` (installs
+  `/usr/bin/opencode-local-setup`) and `packaging/make-apt-repo.sh` builds a
+  local apt repository, so `sudo apt install` and
+  `sudo apt update && sudo apt upgrade` work. CI attaches the `.deb` to releases.
+- Version is now `0.2.0`; release tags continue as `v0.2.<run_number>`.
 
 ### 2026-12-07 (install/delete)
 
