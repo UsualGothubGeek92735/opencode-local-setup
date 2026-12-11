@@ -35,7 +35,10 @@ jobs:
 
       - name: Stamp version (Unix)
         if: runner.os != 'Windows'
-        run: sed -i "s/^VERSION = .*/VERSION = \"0.2.${GITHUB_RUN_NUMBER}\"/" opencode-local-setup.py
+        run: |
+          sed "s/^VERSION = .*/VERSION = \"0.2.${GITHUB_RUN_NUMBER}\"/" \
+            opencode-local-setup.py > opencode-local-setup.py.tmp
+          mv opencode-local-setup.py.tmp opencode-local-setup.py
 
       - name: Stamp version (Windows)
         if: runner.os == 'Windows'
@@ -128,7 +131,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Stamp version
-        run: sed -i "s/^VERSION = .*/VERSION = \"0.2.${GITHUB_RUN_NUMBER}\"/" opencode-local-setup.py
+        run: |
+          sed "s/^VERSION = .*/VERSION = \"0.2.${GITHUB_RUN_NUMBER}\"/" \
+            opencode-local-setup.py > opencode-local-setup.py.tmp
+          mv opencode-local-setup.py.tmp opencode-local-setup.py
 
       - name: Build .deb and local apt repository
         run: |
