@@ -170,12 +170,6 @@ version.) Remove it with `sudo apt remove opencode-local-setup`.
 
 # Preview without changing anything
 ./opencode-local-setup --dry-run
-
-# Weak PC: only tiny models and a small context (off by default)
-./opencode-local-setup --tiny-mode
-
-# Slow but smart: allow the biggest model that fits, even if it is slow
-./opencode-local-setup --slow-mode
 ```
 
 ## Companion app
@@ -221,8 +215,6 @@ this machine's CPU/GPU.
 | `--context N` | Override context length |
 | `--output N` | Override maximum output tokens |
 | `--target T` | `auto` (default), `opencode`, `cursor`, or `both` |
-| `--slow-mode` | Allow bigger, smarter models even when they are slow |
-| `--tiny-mode` | Only tiny models and a small context (weak PCs) |
 | `--menu` | Choose interactively: set up, update, or delete/restore |
 | `--clean` | Remove known-safe caches and vacuum apt/journal logs |
 | `--prune` | Remove Ollama models other than the chosen one |
@@ -262,6 +254,12 @@ The local model can now call `run` (shell), `read_file`, `write_file`,
 `edit_file` and `list_dir` - the same kind of computer access Cursor's own agent
 has - without Cursor model credits. `--target cursor` configures only Cursor;
 `--target both` configures OpenCode and Cursor.
+
+No Cursor version or model name is hardcoded: the config is merged into
+whatever is already in `mcp.json` (both the `mcpServers` and newer `servers`
+keys are understood) and the model is reached through the standard
+OpenAI-compatible endpoint. That keeps it working across Cursor updates and
+newer agents/models (Grok Build, Composer, and future releases).
 
 ## Updating and removing
 

@@ -57,8 +57,6 @@ Options
   --context N      override context length
   --output N       override max output tokens
   --target T       auto (default), opencode, cursor, or both
-  --slow-mode      allow bigger, smarter models even when they are slow
-  --tiny-mode      only tiny models and a small context (weak PCs)
   --menu           choose interactively: set up, update, or delete/restore
   --install        copy this script/binary to a stable PATH location
   --uninstall      remove the script and undo the generated OpenCode/Cursor setup
@@ -2236,10 +2234,16 @@ def configure_cursor(backend, model, ctx, out_tokens, args):
             existing = {}
     if not isinstance(existing, dict):
         existing = {}
-    servers = existing.get("mcpServers")
+    # Cursor has used "mcpServers" and, in newer VS Code-derived builds,
+    # "servers". Update whichever one already exists and keep the other.
+    servers_key = "mcpServers"
+    if not isinstance(existing.get("mcpServers"), dict) \
+            and isinstance(existing.get("servers"), dict):
+        servers_key = "servers"
+    servers = existing.get(servers_key)
     if not isinstance(servers, dict):
         servers = {}
-        existing["mcpServers"] = servers
+        existing[servers_key] = servers
     servers["local-run"] = _mcp_server_entry()
     if args.dry_run:
         warn("Dry-run: would write %s and %s" % (mcp_file, ref_file))
@@ -2581,11 +2585,19 @@ def _remove_cursor_mcp(entry_name="local-run"):
         data = load_jsonc_text(read_file(path))
     except Exception:  # noqa: BLE001
         return False
-    servers = data.get("mcpServers") if isinstance(data, dict) else None
-    if not isinstance(servers, dict) or entry_name not in servers:
+    if not isinstance(data, dict):
         return False
-    del servers[entry_name]
-    if servers:
+    removed = False
+    for key in ("mcpServers", "servers"):
+        servers = data.get(key)
+        if isinstance(servers, dict) and entry_name in servers:
+            del servers[entry_name]
+            removed = True
+    if not removed:
+        return False
+    remaining = any(isinstance(data.get(k), dict) and data.get(k)
+                    for k in ("mcpServers", "servers"))
+    if remaining:
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2)
             fh.write("\n")
@@ -2904,10 +2916,9 @@ def parse_args():
     p.add_argument("--target", choices=["auto", "opencode", "cursor", "both"], default="auto",
                    help="which app to configure (default: OpenCode, plus Cursor if installed)")
     modes = p.add_mutually_exclusive_group()
-    modes.add_argument("--slow-mode", action="store_true",
-                       help="prefer bigger, smarter models even when they are slow")
-    modes.add_argument("--tiny-mode", action="store_true",
-                       help="use only tiny models and a small context (weak PCs)")
+    # Set by the companion app; not part of the public CLI surface.
+    modes.add_argument("--slow-mode", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument("--tiny-mode", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--menu", "--interactive", action="store_true", dest="menu",
                    help="choose interactively: set up, update, or delete/restore")
     p.add_argument("--mcp-server", action="store_true", help=argparse.SUPPRESS)
