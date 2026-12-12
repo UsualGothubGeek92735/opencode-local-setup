@@ -3839,6 +3839,9 @@ def main():
             configure_mcp_app(label, path_fn(), args)
             if target == "claude":
                 configure_mcp_app("Claude Desktop", claude_desktop_file(), args)
+                info("Claude keeps its own hosted model - local-run only adds "
+                     "computer tools. To use Ollama as the model you need an "
+                     "Anthropic-compatible proxy (e.g. LiteLLM) + ANTHROPIC_BASE_URL.")
         elif target == "deepseek":
             step(7, "DeepSeek")
             info("DeepSeek apps use their own cloud service; nothing local to point at Ollama.")

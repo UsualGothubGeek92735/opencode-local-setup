@@ -9,6 +9,23 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Script smoke test
+        run: |
+          python opencode-local-setup.py --list-backends
+          python opencode-local-setup.py --dry-run --yes
+
   build:
     name: build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
