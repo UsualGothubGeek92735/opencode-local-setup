@@ -2171,12 +2171,7 @@ def _cursor_base_and_key():
 
 def _cursor_ollama_model(model):
     """Pick a local Ollama model for Cursor (never a cloud model id)."""
-    have = sorted(installed_models())
-    if model in have:
-        return model
-    if have:
-        return pick_unknown_model(have)
-    return MODEL_LADDER[0][0]
+    return local_ollama_model(model)
 
 
 def _cursor_reference_text(backend, model, ctx, out_tokens, mcp_file):
@@ -2262,15 +2257,320 @@ def configure_cursor(backend, model, ctx, out_tokens, args):
     ok("Wrote Cursor model notes -> %s" % ref_file)
 
 
+# ---------------------------------------------------------------------------
+# other AI apps: point them at the same local Ollama model
+# ---------------------------------------------------------------------------
+
+EXTRA_AI_APPS = ["windsurf", "zed", "continue", "aider", "vscode"]
+ALL_AI_APPS = ["opencode", "cursor"] + EXTRA_AI_APPS
+
+
+def zed_settings_file():
+    if IS_WINDOWS:
+        base = os.environ.get("APPDATA") or os.path.join(HOME, "AppData", "Roaming")
+        return os.path.join(base, "Zed", "settings.json")
+    return os.path.join(HOME, ".config", "zed", "settings.json")
+
+
+def continue_config_file():
+    return os.path.join(HOME, ".continue", "config.json")
+
+
+def aider_config_file():
+    return os.path.join(HOME, ".aider.conf.yml")
+
+
+def windsurf_mcp_file():
+    return os.path.join(HOME, ".codeium", "windsurf", "mcp_config.json")
+
+
+def vscode_settings_file():
+    if IS_WINDOWS:
+        base = os.environ.get("APPDATA") or os.path.join(HOME, "AppData", "Roaming")
+        return os.path.join(base, "Code", "User", "settings.json")
+    if IS_MAC:
+        return os.path.join(HOME, "Library", "Application Support", "Code",
+                            "User", "settings.json")
+    return os.path.join(HOME, ".config", "Code", "User", "settings.json")
+
+
+def local_ollama_model(model):
+    """Pick a local Ollama model (never a cloud model id)."""
+    have = sorted(installed_models())
+    if model in have:
+        return model
+    if have:
+        return pick_unknown_model(have)
+    return MODEL_LADDER[0][0]
+
+
+def app_installed(app):
+    if app == "cursor":
+        return cursor_installed()
+    if app == "windsurf":
+        return (os.path.isdir(os.path.join(HOME, ".codeium", "windsurf"))
+                or bool(shutil.which("windsurf")))
+    if app == "zed":
+        return (os.path.isdir(os.path.dirname(zed_settings_file()))
+                or bool(shutil.which("zed")))
+    if app == "continue":
+        return (os.path.isdir(os.path.join(HOME, ".continue"))
+                or bool(shutil.which("continue")))
+    if app == "aider":
+        return os.path.exists(aider_config_file()) or bool(shutil.which("aider"))
+    if app == "vscode":
+        return (os.path.isdir(os.path.dirname(vscode_settings_file()))
+                or bool(shutil.which("code")))
+    return False
+
+
+def _load_config_json(path):
+    if os.path.exists(path):
+        try:
+            data = load_jsonc_text(read_file(path))
+            if isinstance(data, dict):
+                return data
+        except Exception as exc:  # noqa: BLE001
+            warn("Could not parse %s (%s); writing a fresh one." % (path, exc))
+    return {}
+
+
+def _save_json(path, data):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+
+
+def _write_config_text(path, text, args, label):
+    if args.dry_run:
+        warn("Dry-run: would write %s" % path)
+        return False
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.exists(path):
+        backup = path + ".bak." + time.strftime("%Y%m%d-%H%M%S")
+        shutil.copy2(path, backup)
+        ok("Backed up old %s config -> %s" % (label, os.path.basename(backup)))
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+    ok("Wrote %s config -> %s" % (label, path))
+    return True
+
+
+def _write_config_json(path, data, args, label):
+    return _write_config_text(path, json.dumps(data, indent=2) + "\n", args, label)
+
+
+def _mcp_servers_key(data):
+    if not isinstance(data.get("mcpServers"), dict) \
+            and isinstance(data.get("servers"), dict):
+        return "servers"
+    return "mcpServers"
+
+
+def configure_mcp_app(label, path, args):
+    step(7, "Configuring %s (MCP tools)" % label)
+    data = _load_config_json(path)
+    key = _mcp_servers_key(data)
+    servers = data.get(key)
+    if not isinstance(servers, dict):
+        servers = {}
+        data[key] = servers
+    servers["local-run"] = _mcp_server_entry()
+    _write_config_json(path, data, args, label)
+
+
+def configure_zed(backend, model, ctx, out_tokens, args):
+    step(7, "Configuring Zed")
+    path = zed_settings_file()
+    data = _load_config_json(path)
+    deep_merge(data, {"language_models": {"ollama": {"api_url": OLLAMA_URL}}})
+    _write_config_json(path, data, args, "Zed")
+    info("In Zed: agent panel -> model picker -> Ollama -> %s" % local_ollama_model(model))
+
+
+def configure_continue(backend, model, ctx, out_tokens, args):
+    step(7, "Configuring Continue.dev")
+    path = continue_config_file()
+    chosen = local_ollama_model(model)
+    data = _load_config_json(path)
+    models = data.get("models")
+    if not isinstance(models, list):
+        models = []
+    models = [m for m in models
+              if not (isinstance(m, dict)
+                      and str(m.get("title", "")).startswith("Ollama ("))]
+    models.append({"title": "Ollama (%s)" % chosen, "provider": "openai",
+                   "model": chosen, "apiBase": OLLAMA_URL + "/v1",
+                   "apiKey": "ollama"})
+    data["models"] = models
+    _write_config_json(path, data, args, "Continue.dev")
+    yaml_path = os.path.join(HOME, ".continue", "config.yaml")
+    if os.path.exists(yaml_path):
+        warn("Continue also has config.yaml; if it is used, add:")
+        print("   models:")
+        print("     - name: Ollama")
+        print("       provider: openai")
+        print("       model: %s" % chosen)
+        print("       apiBase: %s/v1" % OLLAMA_URL)
+        print("       apiKey: ollama")
+
+
+def configure_aider(backend, model, ctx, out_tokens, args):
+    step(7, "Configuring Aider")
+    path = aider_config_file()
+    chosen = local_ollama_model(model)
+    block = ("# >>> opencode-local-setup\n"
+             "openai-api-base: %s/v1\n"
+             "openai-api-key: ollama\n"
+             "model: openai/%s\n"
+             "# <<< opencode-local-setup\n" % (OLLAMA_URL, chosen))
+    text = re.sub(r"# >>> opencode-local-setup.*?# <<< opencode-local-setup\n?",
+                  "", read_file(path), flags=re.S)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    _write_config_text(path, text + block, args, "Aider")
+    info("Aider will use %s through Ollama." % chosen)
+
+
+def configure_vscode(backend, model, ctx, out_tokens, args):
+    step(7, "Configuring VS Code (Cline)")
+    path = vscode_settings_file()
+    chosen = local_ollama_model(model)
+    data = _load_config_json(path)
+    data.update({
+        "cline.apiProvider": "openai",
+        "cline.openAiBaseUrl": OLLAMA_URL + "/v1",
+        "cline.openAiApiKey": "ollama",
+        "cline.openAiModelId": chosen,
+    })
+    _write_config_json(path, data, args, "VS Code (Cline)")
+    info("Cline now points at Ollama (%s)." % chosen)
+
+
+def _remove_mcp_entry(path, entry_name="local-run"):
+    if not os.path.exists(path):
+        return False
+    try:
+        data = load_jsonc_text(read_file(path))
+    except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(data, dict):
+        return False
+    removed = False
+    for key in ("mcpServers", "servers"):
+        servers = data.get(key)
+        if isinstance(servers, dict) and entry_name in servers:
+            del servers[entry_name]
+            removed = True
+    if removed:
+        _save_json(path, data)
+    return removed
+
+
+def cleanup_extra_apps(args):
+    """Undo the changes made to other AI apps (used by --uninstall)."""
+    done = []
+    checks = [
+        ("Windsurf MCP", windsurf_mcp_file(), _remove_mcp_entry),
+        ("Zed", zed_settings_file(), _cleanup_zed),
+        ("Continue.dev", continue_config_file(), _cleanup_continue),
+        ("Aider", aider_config_file(), _cleanup_aider),
+        ("VS Code (Cline)", vscode_settings_file(), _cleanup_vscode),
+    ]
+    for label, path, fn in checks:
+        try:
+            if fn(path):
+                done.append(label)
+                ok("Restored %s config" % label)
+        except Exception as exc:  # noqa: BLE001
+            warn("Could not clean %s: %s" % (label, exc))
+    return done
+
+
+def _cleanup_zed(path):
+    if not os.path.exists(path):
+        return False
+    data = _load_config_json(path)
+    ollama = data.get("language_models", {}).get("ollama") if isinstance(
+        data.get("language_models"), dict) else None
+    if not isinstance(ollama, dict) or ollama.get("api_url") != OLLAMA_URL:
+        return False
+    del ollama["api_url"]
+    if not ollama:
+        del data["language_models"]["ollama"]
+    if not data["language_models"]:
+        del data["language_models"]
+    _save_json(path, data)
+    return True
+
+
+def _cleanup_continue(path):
+    if not os.path.exists(path):
+        return False
+    data = _load_config_json(path)
+    models = data.get("models")
+    if not isinstance(models, list):
+        return False
+    kept = [m for m in models
+            if not (isinstance(m, dict)
+                    and str(m.get("title", "")).startswith("Ollama ("))]
+    if len(kept) == len(models):
+        return False
+    data["models"] = kept
+    _save_json(path, data)
+    return True
+
+
+def _cleanup_aider(path):
+    if not os.path.exists(path):
+        return False
+    text = read_file(path)
+    new = re.sub(r"# >>> opencode-local-setup.*?# <<< opencode-local-setup\n?",
+                 "", text, flags=re.S)
+    if new == text:
+        return False
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(new)
+    return True
+
+
+def _cleanup_vscode(path):
+    if not os.path.exists(path):
+        return False
+    data = _load_config_json(path)
+    keys = ["cline.apiProvider", "cline.openAiBaseUrl",
+            "cline.openAiApiKey", "cline.openAiModelId"]
+    removed = False
+    for key in keys:
+        if key in data:
+            del data[key]
+            removed = True
+    if removed:
+        _save_json(path, data)
+    return removed
+
+
 def resolve_targets(args):
     choice = (getattr(args, "target", None) or "auto").lower()
     if choice == "both":
         return ["opencode", "cursor"]
-    if choice in ("opencode", "cursor"):
-        return [choice]
+    if choice == "all":
+        return list(ALL_AI_APPS)
+    if choice != "auto":
+        picked = []
+        for part in choice.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if part not in ALL_AI_APPS:
+                fail("Unknown target %r (choose from: %s)" % (part, ", ".join(ALL_AI_APPS)))
+                return ["opencode"]
+            picked.append(part)
+        return picked or ["opencode"]
     targets = ["opencode"]
-    if cursor_installed():
-        targets.append("cursor")
+    for app in ALL_AI_APPS[1:]:
+        if app_installed(app):
+            targets.append(app)
     return targets
 
 
@@ -2448,6 +2748,7 @@ def summary(backend, model, ctx, out_tokens, hw, service, targets=None):
         print("   %s %s" % (col("Service   :", "dim"),
                             service or "external server (not managed)"))
     print("   %s %s" % (col("Config    :", "dim"), CONFIG_FILE))
+    print("   %s %s" % (col("Apps      :", "dim"), ", ".join(targets)))
     if "cursor" in targets:
         print("   %s %s" % (col("Cursor MCP:", "dim"), cursor_mcp_file()))
         print("   %s %s" % (col("Cursor doc:", "dim"), cursor_reference_file()))
@@ -2629,6 +2930,12 @@ def do_uninstall(args):
     if os.path.exists(cursor_mcp_file()):
         actions.append(("cursor-mcp", cursor_mcp_file(), None))
 
+    extra_paths = [p for p in (windsurf_mcp_file(), zed_settings_file(),
+                              continue_config_file(), aider_config_file(),
+                              vscode_settings_file()) if os.path.exists(p)]
+    if extra_paths:
+        actions.append(("extra-apps", ", ".join(extra_paths), None))
+
     apt_path = "/usr/bin/opencode-local-setup"
     apt_installed = (not IS_WINDOWS and os.path.exists(apt_path)
                      and run("dpkg -s opencode-local-setup").returncode == 0)
@@ -2641,6 +2948,8 @@ def do_uninstall(args):
             print("   - restore %s from %s" % (path, os.path.basename(extra)))
         elif kind == "cursor-mcp":
             print("   - remove the local-run MCP entry from %s" % path)
+        elif kind == "extra-apps":
+            print("   - remove entries written into other AI apps")
         else:
             print("   - remove %s" % path)
     if apt_installed:
@@ -2666,6 +2975,9 @@ def do_uninstall(args):
             if kind == "cursor-mcp":
                 if _remove_cursor_mcp():
                     ok("Removed local-run MCP entry")
+                continue
+            if kind == "extra-apps":
+                cleanup_extra_apps(args)
                 continue
             if os.path.isdir(path):
                 shutil.rmtree(path, ignore_errors=True)
@@ -2913,8 +3225,9 @@ def parse_args():
                    help="download and install the newest GitHub release of this script")
     p.add_argument("--check-update", action="store_true",
                    help="check GitHub for a newer release and exit")
-    p.add_argument("--target", choices=["auto", "opencode", "cursor", "both"], default="auto",
-                   help="which app to configure (default: OpenCode, plus Cursor if installed)")
+    p.add_argument("--target", default="auto",
+                   help="apps to configure: auto, all, or a comma list of "
+                        "opencode, cursor, windsurf, zed, continue, aider, vscode")
     modes = p.add_mutually_exclusive_group()
     # Set by the companion app; not part of the public CLI surface.
     modes.add_argument("--slow-mode", action="store_true", help=argparse.SUPPRESS)
@@ -3088,10 +3401,19 @@ def main():
             report_tool_test(res)
 
     targets = resolve_targets(args)
-    if "opencode" in targets:
-        configure_opencode(backend, model, ctx, out_tokens, args)
-    if "cursor" in targets:
-        configure_cursor(backend, model, ctx, out_tokens, args)
+    writers = {
+        "opencode": configure_opencode,
+        "cursor": configure_cursor,
+        "zed": configure_zed,
+        "continue": configure_continue,
+        "aider": configure_aider,
+        "vscode": configure_vscode,
+    }
+    for target in targets:
+        if target == "windsurf":
+            configure_mcp_app("Windsurf", windsurf_mcp_file(), args)
+        elif target in writers:
+            writers[target](backend, model, ctx, out_tokens, args)
 
     if args.clean:
         clean_disk(args)

@@ -214,7 +214,7 @@ this machine's CPU/GPU.
 | `--api-key-env VAR` | Ignored (local Ollama only) |
 | `--context N` | Override context length |
 | `--output N` | Override maximum output tokens |
-| `--target T` | `auto` (default), `opencode`, `cursor`, or `both` |
+| `--target T` | `auto` (default), `all`, or a comma list of apps (see below) |
 | `--menu` | Choose interactively: set up, update, or delete/restore |
 | `--clean` | Remove known-safe caches and vacuum apt/journal logs |
 | `--prune` | Remove Ollama models other than the chosen one |
@@ -260,6 +260,28 @@ whatever is already in `mcp.json` (both the `mcpServers` and newer `servers`
 keys are understood) and the model is reached through the standard
 OpenAI-compatible endpoint. That keeps it working across Cursor updates and
 newer agents/models (Grok Build, Composer, and future releases).
+
+## Other AI apps
+
+`--target` accepts `all` or a comma list of apps. Every app is pointed at the
+same local Ollama model - no cloud keys are involved:
+
+| App id | What is written |
+| --- | --- |
+| `opencode` | `~/.config/opencode/opencode.jsonc` + the `run` plugin |
+| `cursor` | `~/.cursor/mcp.json` + `~/.cursor/opencode-local-setup.md` |
+| `windsurf` | `~/.codeium/windsurf/mcp_config.json` (`local-run` MCP tools) |
+| `zed` | `~/.config/zed/settings.json` (Ollama API URL) |
+| `continue` | `~/.continue/config.json` (OpenAI-compatible Ollama model) |
+| `aider` | `~/.aider.conf.yml` (OpenAI-compatible Ollama model) |
+| `vscode` | VS Code `settings.json` (Cline pointed at Ollama) |
+
+Examples:
+
+```bash
+./opencode-local-setup --target all
+./opencode-local-setup --target zed,aider
+```
 
 ## Updating and removing
 
