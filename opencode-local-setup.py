@@ -2323,7 +2323,8 @@ def configure_cursor(backend, model, ctx, out_tokens, args):
 
 EXTRA_AI_APPS = ["windsurf", "zed", "continue", "aider", "vscode",
                  "gemini", "claude", "openclaw", "antigravity", "deepseek",
-                 "base44", "web", "terminal", "jetbrains", "qwen", "kiro"]
+                 "base44", "web", "terminal", "jetbrains", "qwen", "kiro",
+                 "codex", "crush", "amazonq", "droid"]
 ALL_AI_APPS = ["opencode", "cursor"] + EXTRA_AI_APPS
 
 # Agent apps that take an MCP server entry: app id -> (label, config path).
@@ -2336,7 +2337,18 @@ MCP_APP_PATHS = {
                     lambda: os.path.join(HOME, ".antigravity", "mcp.json")),
     "qwen": ("Qwen Code", lambda: os.path.join(HOME, ".qwen", "settings.json")),
     "kiro": ("Kiro", lambda: os.path.join(HOME, ".kiro", "settings", "mcp.json")),
+    "amazonq": ("Amazon Q Developer",
+                lambda: os.path.join(HOME, ".aws", "amazonq", "mcp.json")),
+    "droid": ("Droid (Factory)", lambda: os.path.join(HOME, ".factory", "mcp.json")),
 }
+
+
+def codex_config_file():
+    return os.path.join(HOME, ".codex", "config.toml")
+
+
+def crush_config_file():
+    return os.path.join(HOME, ".config", "crush", "crush.json")
 
 
 def zed_settings_file():
@@ -2543,6 +2555,14 @@ def app_installed(app):
         return os.path.isdir(os.path.join(HOME, ".qwen")) or bool(shutil.which("qwen"))
     if app == "kiro":
         return os.path.isdir(os.path.join(HOME, ".kiro")) or bool(shutil.which("kiro"))
+    if app == "codex":
+        return os.path.isdir(os.path.join(HOME, ".codex")) or bool(shutil.which("codex"))
+    if app == "crush":
+        return os.path.isdir(os.path.join(HOME, ".config", "crush")) or bool(shutil.which("crush"))
+    if app == "amazonq":
+        return os.path.isdir(os.path.join(HOME, ".aws", "amazonq")) or bool(shutil.which("q"))
+    if app == "droid":
+        return os.path.isdir(os.path.join(HOME, ".factory")) or bool(shutil.which("droid"))
     if app in ("deepseek", "base44", "web", "terminal", "jetbrains"):
         return False
     return False
@@ -2743,6 +2763,63 @@ def configure_vscode(backend, model, ctx, out_tokens, args):
     info("Cline now points at Ollama (%s)." % chosen)
 
 
+def configure_codex(args):
+    step(7, "Configuring Codex CLI (MCP tools)")
+    path = codex_config_file()
+    entry = _mcp_server_entry()
+    toml_args = ", ".join('"%s"' % a.replace("\\", "\\\\") for a in entry.get("args") or [])
+    block = ("# >>> opencode-local-setup\n"
+             "[mcp_servers.local-run]\n"
+             'command = "%s"\n'
+             "args = [%s]\n"
+             "# <<< opencode-local-setup\n"
+             % (entry["command"].replace("\\", "\\\\"), toml_args))
+    text = re.sub(r"# >>> opencode-local-setup.*?# <<< opencode-local-setup\n?",
+                  "", read_file(path), flags=re.S)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    _write_config_text(path, text + block, args, "Codex CLI")
+
+
+def configure_crush(args):
+    step(7, "Configuring Crush (MCP tools)")
+    path = crush_config_file()
+    data = _load_config_json(path)
+    servers = data.get("mcp")
+    if not isinstance(servers, dict):
+        servers = {}
+        data["mcp"] = servers
+    entry = _mcp_server_entry()
+    servers["local-run"] = {"type": "stdio", "command": entry["command"],
+                            "args": entry.get("args") or []}
+    _write_config_json(path, data, args, "Crush")
+
+
+def _cleanup_codex(path):
+    if not os.path.exists(path):
+        return False
+    text = read_file(path)
+    new = re.sub(r"# >>> opencode-local-setup.*?# <<< opencode-local-setup\n?",
+                 "", text, flags=re.S)
+    if new == text:
+        return False
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(new)
+    return True
+
+
+def _cleanup_crush(path):
+    if not os.path.exists(path):
+        return False
+    data = _load_config_json(path)
+    servers = data.get("mcp")
+    if not isinstance(servers, dict) or "local-run" not in servers:
+        return False
+    del servers["local-run"]
+    _save_json(path, data)
+    return True
+
+
 def _remove_mcp_entry(path, entry_name="local-run"):
     if not os.path.exists(path):
         return False
@@ -2771,6 +2848,8 @@ def cleanup_extra_apps(args):
         ("Continue.dev", continue_config_file(), _cleanup_continue),
         ("Aider", aider_config_file(), _cleanup_aider),
         ("VS Code (Cline)", vscode_settings_file(), _cleanup_vscode),
+        ("Codex CLI", codex_config_file(), _cleanup_codex),
+        ("Crush", crush_config_file(), _cleanup_crush),
     ]
     checks += [(label + " MCP", path_fn(), _remove_mcp_entry)
                for label, path_fn in MCP_APP_PATHS.values()]
@@ -3246,7 +3325,7 @@ def do_uninstall(args):
 
     extra_paths = [p for p in (
         [zed_settings_file(), continue_config_file(), aider_config_file(),
-         vscode_settings_file()]
+         vscode_settings_file(), codex_config_file(), crush_config_file()]
         + [path_fn() for _label, path_fn in MCP_APP_PATHS.values()]
         + [claude_desktop_file()])
         if os.path.exists(p)]
@@ -3863,6 +3942,10 @@ def main():
             configure_web_ai(target, backend, model, ctx, out_tokens, args)
         elif target == "terminal":
             configure_terminal(backend, model, ctx, out_tokens, args)
+        elif target == "codex":
+            configure_codex(args)
+        elif target == "crush":
+            configure_crush(args)
         elif target == "jetbrains":
             step(7, "JetBrains Air")
             chosen = local_ollama_model(model)
