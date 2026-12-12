@@ -2323,7 +2323,7 @@ def configure_cursor(backend, model, ctx, out_tokens, args):
 
 EXTRA_AI_APPS = ["windsurf", "zed", "continue", "aider", "vscode",
                  "gemini", "claude", "openclaw", "antigravity", "deepseek",
-                 "base44", "web", "terminal", "jetbrains"]
+                 "base44", "web", "terminal", "jetbrains", "qwen", "kiro"]
 ALL_AI_APPS = ["opencode", "cursor"] + EXTRA_AI_APPS
 
 # Agent apps that take an MCP server entry: app id -> (label, config path).
@@ -2334,6 +2334,8 @@ MCP_APP_PATHS = {
     "openclaw": ("OpenClaw", lambda: os.path.join(HOME, ".openclaw", "openclaw.json")),
     "antigravity": ("Google Antigravity",
                     lambda: os.path.join(HOME, ".antigravity", "mcp.json")),
+    "qwen": ("Qwen Code", lambda: os.path.join(HOME, ".qwen", "settings.json")),
+    "kiro": ("Kiro", lambda: os.path.join(HOME, ".kiro", "settings", "mcp.json")),
 }
 
 
@@ -2537,6 +2539,10 @@ def app_installed(app):
     if app == "antigravity":
         return (os.path.isdir(os.path.join(HOME, ".antigravity"))
                 or bool(shutil.which("antigravity")))
+    if app == "qwen":
+        return os.path.isdir(os.path.join(HOME, ".qwen")) or bool(shutil.which("qwen"))
+    if app == "kiro":
+        return os.path.isdir(os.path.join(HOME, ".kiro")) or bool(shutil.which("kiro"))
     if app in ("deepseek", "base44", "web", "terminal", "jetbrains"):
         return False
     return False
@@ -2854,8 +2860,12 @@ def resolve_targets(args, installed=None):
             part = part.strip()
             if not part:
                 continue
+            if part.startswith("custom:") and len(part) > 7:
+                picked.append(part)
+                continue
             if part not in ALL_AI_APPS:
-                fail("Unknown target %r (choose from: %s)" % (part, ", ".join(ALL_AI_APPS)))
+                fail("Unknown target %r (choose from: %s, or custom:<mcp.json path>)"
+                     % (part, ", ".join(ALL_AI_APPS)))
                 return ["opencode"]
             picked.append(part)
         return picked or ["opencode"]
@@ -3834,7 +3844,9 @@ def main():
         "vscode": configure_vscode,
     }
     for target in targets:
-        if target in MCP_APP_PATHS:
+        if target.startswith("custom:"):
+            configure_mcp_app("Custom app", target.split(":", 1)[1], args)
+        elif target in MCP_APP_PATHS:
             label, path_fn = MCP_APP_PATHS[target]
             configure_mcp_app(label, path_fn(), args)
             if target == "claude":
