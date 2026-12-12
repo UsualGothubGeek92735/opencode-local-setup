@@ -286,6 +286,8 @@ same local Ollama model - no cloud keys are involved:
 | `openclaw` | `~/.openclaw/openclaw.json` (`local-run` MCP tools) |
 | `antigravity` | `~/.antigravity/mcp.json` (`local-run` MCP tools) |
 | `deepseek` | Note only: DeepSeek apps are cloud; use a DeepSeek model through Ollama |
+| `base44` | Web AI profile (`~/.config/opencode-local-setup/web-ai.json`) |
+| `web` | Web AI profile for Open WebUI, LibreChat, LobeChat, Chatbox, ... |
 
 Claude Code and Gemini CLI keep their own hosted model, but get the local
 `local-run` MCP tools; no cloud API keys are written by this script. MCP entries

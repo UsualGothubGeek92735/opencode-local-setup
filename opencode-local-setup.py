@@ -2310,7 +2310,8 @@ def configure_cursor(backend, model, ctx, out_tokens, args):
 # ---------------------------------------------------------------------------
 
 EXTRA_AI_APPS = ["windsurf", "zed", "continue", "aider", "vscode",
-                 "gemini", "claude", "openclaw", "antigravity", "deepseek"]
+                 "gemini", "claude", "openclaw", "antigravity", "deepseek",
+                 "base44", "web"]
 ALL_AI_APPS = ["opencode", "cursor"] + EXTRA_AI_APPS
 
 # Agent apps that take an MCP server entry: app id -> (label, config path).
@@ -2514,7 +2515,7 @@ def app_installed(app):
     if app == "antigravity":
         return (os.path.isdir(os.path.join(HOME, ".antigravity"))
                 or bool(shutil.which("antigravity")))
-    if app == "deepseek":
+    if app in ("deepseek", "base44", "web"):
         return False
     return False
 
@@ -2625,6 +2626,44 @@ def configure_aider(backend, model, ctx, out_tokens, args):
         text += "\n"
     _write_config_text(path, text + block, args, "Aider")
     info("Aider will use %s through Ollama." % chosen)
+
+
+def web_profile_file():
+    return os.path.join(HOME, ".config", "opencode-local-setup", "web-ai.json")
+
+
+def configure_web_ai(target, backend, model, ctx, out_tokens, args):
+    """Write a copy-paste profile for web-based AI apps (Base44, Open WebUI, ...)."""
+    label = "Base44" if target == "base44" else "Web AI"
+    step(7, "Configuring %s (web apps)" % label)
+    chosen = local_ollama_model(model)
+    profile = {
+        "provider": "Ollama (local)",
+        "openai_base_url": OLLAMA_URL + "/v1",
+        "api_key": "ollama",
+        "model": chosen,
+        "context": ctx,
+        "max_output_tokens": out_tokens,
+        "mcp_server": _mcp_server_entry(),
+        "where_to_paste": {
+            "Open WebUI": "Settings -> Connections -> OpenAI API (base URL + key)",
+            "LibreChat": "librechat.yaml custom endpoint / OPENAI_API_KEY",
+            "LobeChat": "Settings -> Language Model -> OpenAI (base URL + key)",
+            "Chatbox": "Settings -> Model provider -> OpenAI API compatible",
+            "Base44": "hosted app builder: use its custom model/integration settings",
+        },
+    }
+    path = web_profile_file()
+    if args.dry_run:
+        warn("Dry-run: would write %s" % path)
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(profile, fh, indent=2)
+        fh.write("\n")
+    ok("Wrote web AI profile -> %s" % path)
+    info("Paste: base URL %s, key %s, model %s" % (
+        profile["openai_base_url"], profile["api_key"], chosen))
 
 
 def configure_vscode(backend, model, ctx, out_tokens, args):
@@ -3128,6 +3167,9 @@ def do_uninstall(args):
     rule = cursor_self_review_file()
     if os.path.exists(rule) and "opencode-local-setup" in read_file(rule):
         actions.append(("delete", rule, None))
+    webprofile = web_profile_file()
+    if os.path.exists(webprofile):
+        actions.append(("delete", webprofile, None))
     if os.path.exists(cursor_mcp_file()):
         actions.append(("cursor-mcp", cursor_mcp_file(), None))
 
@@ -3718,6 +3760,8 @@ def main():
             info("DeepSeek apps use their own cloud service; nothing local to point at Ollama.")
             info("For local DeepSeek models: ollama pull deepseek-r1:1.5b")
             info("Then re-run with --model deepseek-r1:1.5b")
+        elif target in ("base44", "web"):
+            configure_web_ai(target, backend, model, ctx, out_tokens, args)
         elif target in writers:
             writers[target](backend, model, ctx, out_tokens, args)
 
