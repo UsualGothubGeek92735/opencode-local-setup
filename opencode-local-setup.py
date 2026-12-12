@@ -3828,6 +3828,54 @@ def do_update(args):
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def check_script_copy(path):
+    """Return (ok, reason) for an installed copy of this script."""
+    if not os.path.exists(path):
+        return True, "not installed"
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4)
+            fh.seek(0)
+            data = fh.read(4 * 1024 * 1024)
+    except OSError as exc:
+        return False, str(exc)
+    binary = (head in (b"\x7fELF", b"MZ")
+              or head[:4] in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe",
+                              b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf"))
+    if binary:
+        return (os.access(path, os.X_OK), "binary" if os.access(path, os.X_OK)
+                else "not executable")
+    try:
+        compile(data.decode("utf-8", "replace"), path, "exec")
+    except SyntaxError as exc:
+        return False, "syntax error line %s: %s" % (exc.lineno, exc.msg)
+    return True, "ok"
+
+
+def repair_script_copy(path):
+    """Restore a broken script copy from its newest backup or the latest release."""
+    backups = sorted(glob.glob(path + ".bak.*") + glob.glob(path + ".broken.*"))
+    for backup in reversed(backups):
+        if check_script_copy(backup)[0]:
+            shutil.copy2(backup, path)
+            if not IS_WINDOWS:
+                os.chmod(path, 0o755)
+            return "restored %s from %s" % (path, os.path.basename(backup))
+    try:
+        rel = latest_release()
+        url = next((a.get("browser_download_url") for a in rel.get("assets", [])
+                    if a.get("name") == "opencode-local-setup.py"), None)
+        if not url:
+            return None
+        tmp = path + ".tmp"
+        _download(url, tmp)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, path)
+        return "reinstalled %s from %s" % (path, rel.get("tag_name") or "the latest release")
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def doctor(args):
     """Check and repair Ollama, configs and leftover partial files."""
     step(0, "Doctor")
@@ -3882,6 +3930,40 @@ def doctor(args):
                 pass
         ok("Removed stale file %s" % path)
         fixed += 1
+    # Scan installed copies for broken/truncated versions and fix them.
+    seen = set()
+    for path in (install_target_path(), current_program_path()):
+        key = os.path.abspath(path).lower()
+        if key in seen or not os.path.exists(path):
+            continue
+        seen.add(key)
+        healthy, why = check_script_copy(path)
+        if healthy:
+            ok("Script copy is healthy: %s" % path)
+            continue
+        problems += 1
+        warn("Broken script copy: %s (%s)" % (path, why))
+        if args.dry_run:
+            warn("Dry-run: would repair it")
+            continue
+        message = repair_script_copy(path)
+        if message:
+            ok(message)
+            fixed += 1
+        else:
+            warn("Could not repair %s automatically." % path)
+    for leftover in glob.glob(os.path.join(
+            os.path.dirname(install_target_path()), "*.tmp")):
+        problems += 1
+        if args.dry_run:
+            warn("Dry-run: would remove %s" % leftover)
+            continue
+        try:
+            os.remove(leftover)
+            ok("Removed partial download %s" % leftover)
+            fixed += 1
+        except OSError:
+            pass
     if os.path.exists(cursor_mcp_file()):
         verify_mcp_tools(args)
     print()
