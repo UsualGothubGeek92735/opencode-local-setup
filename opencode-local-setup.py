@@ -56,7 +56,10 @@ Options
   --api-key-env V  env var holding the key for --backend custom (default OPENAI_API_KEY)
   --context N      override context length
   --output N       override max output tokens
-  --target T       auto (default), opencode, cursor, or both
+  --target T       auto (default), all, or a comma list of app ids
+  --choose-apps    choose which AI apps to use (installs missing ones)
+  --doctor         check and repair the local setup, then exit
+  --quick          finish fast: skip the self-test and Ollama service tuning
   --menu           choose interactively: set up, update, or delete/restore
   --install        copy this script/binary to a stable PATH location
   --uninstall      remove the script and undo the generated OpenCode/Cursor setup
@@ -2360,6 +2363,127 @@ def local_ollama_model(model):
     return MODEL_LADDER[0][0]
 
 
+# How to install each app when it is missing. Empty command = manual download.
+APP_INSTALL = {
+    "opencode": {"url": "https://opencode.ai",
+                 "windows": "npm install -g opencode-ai",
+                 "darwin": "curl -fsSL https://opencode.ai/install | bash",
+                 "linux": "curl -fsSL https://opencode.ai/install | bash"},
+    "cursor": {"url": "https://cursor.com/downloads",
+               "windows": "winget install --id Anysphere.Cursor -e",
+               "darwin": "brew install --cask cursor", "linux": ""},
+    "windsurf": {"url": "https://windsurf.com/download",
+                 "windows": "winget install --id Codeium.Windsurf -e",
+                 "darwin": "brew install --cask windsurf", "linux": ""},
+    "zed": {"url": "https://zed.dev/download",
+            "windows": "winget install --id ZedIndustries.Zed -e",
+            "darwin": "brew install --cask zed",
+            "linux": "curl -f https://zed.dev/install.sh | sh"},
+    "continue": {"url": "https://continue.dev",
+                 "windows": "code --install-extension Continue.continue",
+                 "darwin": "code --install-extension Continue.continue",
+                 "linux": "code --install-extension Continue.continue"},
+    "aider": {"url": "https://aider.chat",
+              "windows": "python -m pip install --user aider-chat",
+              "darwin": "python3 -m pip install --user aider-chat",
+              "linux": "python3 -m pip install --user aider-chat"},
+    "vscode": {"url": "https://code.visualstudio.com",
+               "windows": "winget install --id Microsoft.VisualStudioCode -e",
+               "darwin": "brew install --cask visual-studio-code",
+               "linux": "sudo apt install -y code"},
+    "gemini": {"url": "https://github.com/google-gemini/gemini-cli",
+               "windows": "npm install -g @google/gemini-cli",
+               "darwin": "npm install -g @google/gemini-cli",
+               "linux": "npm install -g @google/gemini-cli"},
+    "claude": {"url": "https://claude.com/claude-code",
+               "windows": "npm install -g @anthropic-ai/claude-code",
+               "darwin": "npm install -g @anthropic-ai/claude-code",
+               "linux": "npm install -g @anthropic-ai/claude-code"},
+    "openclaw": {"url": "https://openclaw.ai",
+                 "windows": "npm install -g openclaw",
+                 "darwin": "npm install -g openclaw",
+                 "linux": "npm install -g openclaw"},
+    "antigravity": {"url": "https://antigravity.google",
+                    "windows": "", "darwin": "", "linux": ""},
+    "deepseek": {"url": "https://ollama.com/library/deepseek-r1",
+                 "windows": "", "darwin": "", "linux": ""},
+}
+
+
+def app_install_cmd(app):
+    spec = APP_INSTALL.get(app) or {}
+    key = "windows" if IS_WINDOWS else ("darwin" if IS_MAC else "linux")
+    return spec.get(key) or ""
+
+
+def install_app(app, args):
+    cmd = app_install_cmd(app)
+    url = (APP_INSTALL.get(app) or {}).get("url")
+    if not cmd:
+        warn("No automatic installer for %s." % app)
+        if url:
+            info("Download: %s" % url)
+        return False
+    info("Installing %s: %s" % (app, cmd))
+    if args.dry_run:
+        warn("Dry-run: would run the command above")
+        return True
+    res = run(cmd, timeout=1800, capture=False)
+    if res.returncode == 0:
+        ok("%s installer finished." % app)
+        return True
+    warn("%s installer failed (exit %s)." % (app, res.returncode))
+    if url:
+        info("Download manually: %s" % url)
+    return False
+
+
+def choose_apps_interactive(args):
+    """Let the user pick apps; install the missing ones on request."""
+    step(0, "Choose AI apps")
+    for i, app in enumerate(ALL_AI_APPS, 1):
+        status = "installed" if app_installed(app) else "missing"
+        print("   %2d) %-12s [%s]" % (i, app, status))
+    try:
+        ans = input("Apps to use (comma numbers, 'all', Enter = auto-detect): ").strip()
+    except EOFError:
+        ans = ""
+    if not ans:
+        return
+    if ans.lower() == "all":
+        selected = list(ALL_AI_APPS)
+    else:
+        selected = []
+        for part in re.split(r"[\s,]+", ans):
+            if not part:
+                continue
+            try:
+                index = int(part) - 1
+            except ValueError:
+                if part in ALL_AI_APPS:
+                    selected.append(part)
+                continue
+            if 0 <= index < len(ALL_AI_APPS):
+                selected.append(ALL_AI_APPS[index])
+    if not selected:
+        return
+    for app in selected:
+        if app_installed(app):
+            ok("%s is already installed" % app)
+            continue
+        if args.yes:
+            install_app(app, args)
+        else:
+            try:
+                answer = input("Install %s? [y/N] " % app).strip().lower()
+            except EOFError:
+                answer = ""
+            if answer in ("y", "yes"):
+                install_app(app, args)
+    args.target = ",".join(selected)
+    info("Using: %s" % args.target)
+
+
 def app_installed(app):
     if app == "opencode":
         return os.path.isdir(CONFIG_DIR) or bool(shutil.which("opencode"))
@@ -3274,6 +3398,73 @@ def do_update(args):
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def doctor(args):
+    """Check and repair Ollama, configs and leftover partial files."""
+    step(0, "Doctor")
+    problems = 0
+    fixed = 0
+    if not shutil.which("ollama"):
+        problems += 1
+        warn("Ollama is not installed.")
+        if args.yes and not args.dry_run and ensure_ollama(args):
+            fixed += 1
+    elif not ollama_up():
+        problems += 1
+        warn("Ollama server is not responding.")
+        if args.yes and not args.dry_run and ensure_running(args):
+            ok("Ollama is running now.")
+            fixed += 1
+    else:
+        ok("Ollama is installed and running.")
+    for _cfg_dir, cfg_file, _plugin in config_targets():
+        if not os.path.exists(cfg_file):
+            continue
+        try:
+            load_jsonc_text(read_file(cfg_file))
+            ok("Config parses: %s" % cfg_file)
+        except Exception as exc:  # noqa: BLE001
+            problems += 1
+            warn("Broken config %s: %s" % (cfg_file, exc))
+            backup = _oldest_backup(cfg_file)
+            if args.dry_run:
+                warn("Dry-run: would restore or remove it")
+            elif backup:
+                shutil.copy2(backup, cfg_file)
+                ok("Restored from %s" % os.path.basename(backup))
+                fixed += 1
+            else:
+                os.remove(cfg_file)
+                ok("Removed broken config (re-run setup to rebuild).")
+                fixed += 1
+    stale = (glob.glob(os.path.join(tempfile.gettempdir(), "opencode-update-*"))
+             + glob.glob(os.path.join(CONFIG_DIR, "*.tmp")))
+    for path in stale:
+        problems += 1
+        if args.dry_run:
+            warn("Dry-run: would remove %s" % path)
+            continue
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        ok("Removed stale file %s" % path)
+        fixed += 1
+    if os.path.exists(cursor_mcp_file()):
+        verify_mcp_tools(args)
+    print()
+    if problems == 0:
+        ok("No problems found.")
+        return 0
+    if fixed >= problems:
+        ok("Fixed %d problem(s)." % fixed)
+        return 0
+    warn("%d problem(s) remain; re-run with --yes or reinstall." % (problems - fixed))
+    return 1
+
+
 def parse_args():
     p = argparse.ArgumentParser(
         description="Configure OpenCode to use any supported AI (local or cloud).",
@@ -3314,6 +3505,12 @@ def parse_args():
     modes.add_argument("--tiny-mode", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--menu", "--interactive", action="store_true", dest="menu",
                    help="choose interactively: set up, update, or delete/restore")
+    p.add_argument("--choose-apps", action="store_true",
+                   help="choose which AI apps to use; install missing ones")
+    p.add_argument("--doctor", action="store_true",
+                   help="check and repair the local setup, then exit")
+    p.add_argument("--quick", action="store_true",
+                   help="finish fast: skip the self-test and Ollama service tuning")
     p.add_argument("--self-review", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--mcp-server", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("command", nargs="?", help=argparse.SUPPRESS)
@@ -3358,8 +3555,16 @@ def main():
     if args.update:
         banner()
         return do_update(args)
+    if args.doctor:
+        banner()
+        return doctor(args)
+    if args.quick:
+        args.no_test = True
 
-    if args.menu:
+    if args.choose_apps:
+        banner()
+        choose_apps_interactive(args)
+    elif args.menu:
         banner()
         choice = interactive_menu()
         if choice in ("2", "update", "u"):
@@ -3458,9 +3663,12 @@ def main():
 
     service = None
     if backend["id"] == "ollama":
-        service = configure_service(ctx, args)
-        if not args.dry_run:
-            wait_ollama(30)
+        if args.quick:
+            info("Quick mode: skipping Ollama service tuning.")
+        else:
+            service = configure_service(ctx, args)
+            if not args.dry_run:
+                wait_ollama(30)
 
     if not args.no_test and not args.dry_run:
         step(5, "Self-test: can the model act on this machine?")

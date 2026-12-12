@@ -219,6 +219,9 @@ this machine's CPU/GPU.
 | `--output N` | Override maximum output tokens |
 | `--target T` | `auto` (default), `all`, or a comma list of apps (see below) |
 | `--menu` | Choose interactively: set up, update, or delete/restore |
+| `--choose-apps` | Pick which AI apps to use; install missing ones |
+| `--doctor` | Check and repair Ollama/configs/partial files, then exit |
+| `--quick` | Finish fast: skip the self-test and Ollama service tuning |
 | `--clean` | Remove known-safe caches and vacuum apt/journal logs |
 | `--prune` | Remove Ollama models other than the chosen one |
 | `--no-test` | Skip the live tool-call self-test |
