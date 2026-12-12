@@ -355,6 +355,10 @@ pyinstaller --onefile --name opencode-local-setup opencode-local-setup.py
 A `.gitlab-ci.yml` fallback is included for GitLab runners. GitLab CI cannot always
 provide the same macOS/Windows runner labels as GitHub-hosted runners.
 
+## Contributors
+
+See [CONTRIBUTORS.md](CONTRIBUTORS.md).
+
 ## Updates
 
 ### 2026-12-11 (modes, companion app, icons)
