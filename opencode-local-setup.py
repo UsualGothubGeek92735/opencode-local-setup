@@ -2323,7 +2323,7 @@ def configure_cursor(backend, model, ctx, out_tokens, args):
 
 EXTRA_AI_APPS = ["windsurf", "zed", "continue", "aider", "vscode",
                  "gemini", "claude", "openclaw", "antigravity", "deepseek",
-                 "base44", "web", "terminal"]
+                 "base44", "web", "terminal", "jetbrains"]
 ALL_AI_APPS = ["opencode", "cursor"] + EXTRA_AI_APPS
 
 # Agent apps that take an MCP server entry: app id -> (label, config path).
@@ -2527,7 +2527,7 @@ def app_installed(app):
     if app == "antigravity":
         return (os.path.isdir(os.path.join(HOME, ".antigravity"))
                 or bool(shutil.which("antigravity")))
-    if app in ("deepseek", "base44", "web", "terminal"):
+    if app in ("deepseek", "base44", "web", "terminal", "jetbrains"):
         return False
     return False
 
@@ -2952,7 +2952,7 @@ def find_working_model(primary, total_mib, args):
         if cand != primary:
             if not ensure_model(cand, args):
                 continue
-        res = tool_test(cand)
+        res = tool_test(cand, timeout=300 if IS_WINDOWS else 3600)
         if res.get("ok"):
             return cand, res
         warn("%s failed tool test: %s" % (cand, res.get("error")))
@@ -3153,9 +3153,10 @@ def interactive_menu():
     print("   1) Set up / configure AI now")
     print("   2) Update this program to the newest release")
     print("   3) Delete this program and restore the previous AI setup")
+    print("   4) Fix a broken setup (doctor)")
     print("   0) Quit")
     try:
-        choice = input("Choose [1/2/3/0] (default 1): ").strip().lower()
+        choice = input("Choose [1/2/3/4/0] (default 1): ").strip().lower()
     except EOFError:
         choice = ""
     return choice
@@ -3648,6 +3649,15 @@ def main():
     if args.update:
         banner()
         return do_update(args)
+    if not any((args.dry_run, args.update, args.check_update, args.install,
+                args.uninstall, args.menu, args.doctor, args.choose_apps)):
+        try:
+            rel = latest_release(timeout=5)
+            if version_tuple(rel.get("tag_name")) > version_tuple(VERSION):
+                info("A newer release is available - updating first ...")
+                do_update(args)
+        except Exception:  # noqa: BLE001 - offline just means continue
+            pass
     if args.doctor:
         banner()
         return doctor(args)
@@ -3668,6 +3678,8 @@ def main():
             return do_update(args)
         if choice in ("3", "delete", "uninstall", "d"):
             return do_uninstall(args)
+        if choice in ("4", "fix", "doctor"):
+            return doctor(args)
         if choice in ("0", "q", "quit", "exit"):
             return 0
         # "1" (or empty / unknown) continues with the normal setup below.
@@ -3783,7 +3795,7 @@ def main():
                     model = found
                     ctx = context_for(hw, model, args)
                     out_tokens = output_for(ctx, args)
-            res = tool_test(model)
+            res = tool_test(model, timeout=300 if IS_WINDOWS else 3600)
             if not res.get("ok"):
                 warn("%s: %s" % (model, res.get("error")))
                 found, res2 = find_working_model(model, hw["total_mib"], args)
@@ -3822,6 +3834,12 @@ def main():
             configure_web_ai(target, backend, model, ctx, out_tokens, args)
         elif target == "terminal":
             configure_terminal(backend, model, ctx, out_tokens, args)
+        elif target == "jetbrains":
+            step(7, "JetBrains Air")
+            chosen = local_ollama_model(model)
+            info("In JetBrains Air: AI settings -> OpenAI-compatible provider")
+            info("  Base URL: %s/v1   API key: ollama   Model: %s" % (OLLAMA_URL, chosen))
+            info("MCP: add a stdio server running: %s --mcp-server" % current_program_path())
         elif target in writers:
             writers[target](backend, model, ctx, out_tokens, args)
 
