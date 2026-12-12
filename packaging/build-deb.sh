@@ -38,6 +38,10 @@ mkdir -p "$WORK/DEBIAN" \
 
 install -m 0755 "$SCRIPT" "$WORK/usr/bin/$PKG"
 install -m 0644 "$ROOT/README.md" "$WORK/usr/share/doc/$PKG/README.md"
+mkdir -p "$WORK/usr/share/icons/hicolor/scalable/apps" "$WORK/usr/share/pixmaps"
+install -m 0644 "$ROOT/assets/icon.svg" \
+  "$WORK/usr/share/icons/hicolor/scalable/apps/$PKG.svg"
+install -m 0644 "$ROOT/assets/icon.png" "$WORK/usr/share/pixmaps/$PKG.png"
 
 # script.update: update from the latest GitHub release, for every install type.
 cat > "$WORK/usr/bin/script.update" <<'EOF'

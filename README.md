@@ -1,5 +1,7 @@
 # opencode-local-setup
 
+<img src="assets/icon.png" alt="opencode-local-setup icon" width="96" align="right">
+
 One-shot setup that makes [OpenCode](https://opencode.ai) - and
 [Cursor](https://cursor.com)'s agent - use **local Ollama models**. It detects
 your hardware, installs and tunes Ollama, picks a model that fits, writes valid
@@ -165,7 +167,22 @@ version.) Remove it with `sudo apt remove opencode-local-setup`.
 
 # Preview without changing anything
 ./opencode-local-setup --dry-run
+
+# Weak PC: only tiny models and a small context (off by default)
+./opencode-local-setup --tiny-mode
+
+# Slow but smart: allow the biggest model that fits, even if it is slow
+./opencode-local-setup --slow-mode
 ```
+
+## Companion app
+
+There is a desktop control panel with these settings in a separate repo:
+**[opencode-local-setup-companion](https://github.com/UsualGothubGeek92735/opencode-local-setup-companion)**
+
+It provides slow mode, tiny mode (off by default), a target picker, and
+automatic repair: if the setup script is broken, the companion reinstalls the
+latest GitHub release for you.
 
 ## Supported backends
 
@@ -201,6 +218,8 @@ this machine's CPU/GPU.
 | `--context N` | Override context length |
 | `--output N` | Override maximum output tokens |
 | `--target T` | `auto` (default), `opencode`, `cursor`, or `both` |
+| `--slow-mode` | Allow bigger, smarter models even when they are slow |
+| `--tiny-mode` | Only tiny models and a small context (weak PCs) |
 | `--menu` | Choose interactively: set up, update, or delete/restore |
 | `--clean` | Remove known-safe caches and vacuum apt/journal logs |
 | `--prune` | Remove Ollama models other than the chosen one |
@@ -296,6 +315,16 @@ A `.gitlab-ci.yml` fallback is included for GitLab runners. GitLab CI cannot alw
 provide the same macOS/Windows runner labels as GitHub-hosted runners.
 
 ## Updates
+
+### 2026-12-11 (modes, companion app, icons)
+
+- Added `--slow-mode` (allow bigger, smarter models even when slow) and
+  `--tiny-mode` (tiny models + small context, off by default).
+- Added the [companion app](https://github.com/UsualGothubGeek92735/opencode-local-setup-companion)
+  with slow/tiny modes, a target picker and automatic repair of a broken script.
+- Added original CC0 AI icons for the app and the companion (`assets/icon.svg`,
+  `icon.png`, `icon.ico`), drawn by `assets/make_icon.py`.
+- Added `CONTRIBUTORS.md`.
 
 ### 2026-12-11 (local Ollama only, script.update, menu)
 

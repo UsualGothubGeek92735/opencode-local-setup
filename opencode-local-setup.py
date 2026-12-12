@@ -57,6 +57,8 @@ Options
   --context N      override context length
   --output N       override max output tokens
   --target T       auto (default), opencode, cursor, or both
+  --slow-mode      allow bigger, smarter models even when they are slow
+  --tiny-mode      only tiny models and a small context (weak PCs)
   --menu           choose interactively: set up, update, or delete/restore
   --install        copy this script/binary to a stable PATH location
   --uninstall      remove the script and undo the generated OpenCode/Cursor setup
@@ -709,11 +711,15 @@ def assess_model(hw, tag, params_b, size_mib):
             "ttft_s": round(ttft, 1), "verdict": verdict, "color": color}
 
 
-def recommend_model(hw):
-    """Largest model that fits RAM *and* is actually usable on this CPU/GPU."""
-    assessed = [assess_model(hw, t, p, s) for t, p, s, _n in MODEL_LADDER]
+def recommend_model(hw, tiny=False, slow=False):
+    """Largest model that fits RAM and is usable; --tiny/--slow change the bar."""
+    ladder = MODEL_LADDER
+    if tiny:
+        ladder = [m for m in MODEL_LADDER if m[1] <= 1.5] or MODEL_LADDER[:2]
+    assessed = [assess_model(hw, t, p, s) for t, p, s, _n in ladder]
     fitting = [a for a in assessed if a["fits"]]
-    usable = [a for a in fitting if a["gen_tps"] >= 1.5]
+    min_tps = 0.5 if slow else 1.5
+    usable = [a for a in fitting if a["gen_tps"] >= min_tps]
     chosen = usable[-1] if usable else (fitting[0] if fitting else assessed[0])
     reserve = max(1600, int(hw["total_mib"] * 0.25))
     return chosen, assessed, reserve
@@ -742,6 +748,23 @@ def print_fitness(hw, assessed, chosen):
         warn("This CPU/GPU is weak for local LLMs - expect slow replies.")
         warn("For fast responses you would need a GPU or a cloud model.")
     return chosen["verdict"]
+
+
+def context_for(hw, model, args):
+    if args.context:
+        return args.context
+    ctx = recommend_context(hw["total_mib"], model)
+    if getattr(args, "tiny_mode", False):
+        ctx = min(ctx, 4096)
+    return ctx
+
+
+def output_for(ctx, args):
+    if args.output:
+        return args.output
+    if getattr(args, "tiny_mode", False):
+        return 1024
+    return 2048 if ctx <= 4096 else 4096
 
 
 def recommend_context(total_mib, model_tag):
@@ -1020,7 +1043,7 @@ def choose_best_model(backend, hw, args):
             return backend["model"]
         return pick_unknown_model(sorted(backend_models(backend)))
     if backend["id"] == "ollama":
-        return recommend_model(hw)[0]["tag"]
+        return recommend_model(hw, tiny=args.tiny_mode, slow=args.slow_mode)[0]["tag"]
     models = sorted(backend_models(backend))
     if not models:
         return None
@@ -2333,7 +2356,9 @@ def find_working_model(primary, total_mib, args):
     budget = max(0, total_mib - max(1600, int(total_mib * 0.25)))
     candidates = [primary]
     if not args.no_fallback:
-        for tag, _params, size, _note in MODEL_LADDER:
+        ladder = [m for m in MODEL_LADDER
+                  if not getattr(args, "tiny_mode", False) or m[1] <= 1.5]
+        for tag, _params, size, _note in ladder:
             if tag != primary and size <= budget:
                 candidates.append(tag)
     for cand in candidates:
@@ -2878,6 +2903,11 @@ def parse_args():
                    help="check GitHub for a newer release and exit")
     p.add_argument("--target", choices=["auto", "opencode", "cursor", "both"], default="auto",
                    help="which app to configure (default: OpenCode, plus Cursor if installed)")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--slow-mode", action="store_true",
+                       help="prefer bigger, smarter models even when they are slow")
+    modes.add_argument("--tiny-mode", action="store_true",
+                       help="use only tiny models and a small context (weak PCs)")
     p.add_argument("--menu", "--interactive", action="store_true", dest="menu",
                    help="choose interactively: set up, update, or delete/restore")
     p.add_argument("--mcp-server", action="store_true", help=argparse.SUPPRESS)
@@ -2938,6 +2968,10 @@ def main():
         banner()
     if args.dry_run:
         warn("DRY RUN - no changes will be made")
+    if args.slow_mode:
+        info("Slow mode: the biggest model that fits is allowed even if it is slow.")
+    elif args.tiny_mode:
+        info("Tiny mode: only small models and a small context.")
 
     hw = detect_hardware()
     print_hardware(hw)
@@ -2949,7 +2983,8 @@ def main():
 
     chosen = None
     if backend["id"] == "ollama":
-        chosen, assessed, reserve = recommend_model(hw)
+        chosen, assessed, reserve = recommend_model(
+            hw, tiny=args.tiny_mode, slow=args.slow_mode)
         print_fitness(hw, assessed, chosen)
     elif local:
         print_generic_fitness(hw, backend)
@@ -2989,10 +3024,10 @@ def main():
     if args.context:
         ctx = args.context
     elif local:
-        ctx = recommend_context(hw["total_mib"], model)
+        ctx = context_for(hw, model, args)
     else:
         ctx = 128000
-    out_tokens = args.output or (2048 if ctx <= 4096 else 4096)
+    out_tokens = output_for(ctx, args)
 
     if backend["id"] == "ollama":
         if not ensure_model(model, args) and not args.dry_run:
@@ -3021,8 +3056,9 @@ def main():
                 warn("%s does not advertise tool support; looking for a fallback ..." % model)
                 found, _res = find_working_model(model, hw["total_mib"], args)
                 if found:
-                    model, ctx = found, (args.context or recommend_context(hw["total_mib"], found))
-                    out_tokens = args.output or (2048 if ctx <= 4096 else 4096)
+                    model = found
+                    ctx = context_for(hw, model, args)
+                    out_tokens = output_for(ctx, args)
             res = tool_test(model)
             if not res.get("ok"):
                 warn("%s: %s" % (model, res.get("error")))
@@ -3030,8 +3066,8 @@ def main():
                 if found:
                     model = found
                     res = res2
-                    ctx = args.context or recommend_context(hw["total_mib"], model)
-                    out_tokens = args.output or (2048 if ctx <= 4096 else 4096)
+                    ctx = context_for(hw, model, args)
+                    out_tokens = output_for(ctx, args)
                     service = configure_service(ctx, args)
             report_tool_test(res)
         else:
