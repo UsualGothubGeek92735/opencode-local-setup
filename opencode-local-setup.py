@@ -102,6 +102,7 @@ REPO = "UsualGothubGeek92735/opencode-local-setup"
 RELEASES_API = "https://api.github.com/repos/%s/releases/latest" % REPO
 RELEASES_PAGE = "https://github.com/%s/releases/latest" % REPO
 USER_AGENT = "opencode-local-setup/%s" % VERSION
+QUIET_MODE = False
 
 
 def powershell():
@@ -1458,7 +1459,7 @@ def ensure_model(model, args):
 # ---------------------------------------------------------------------------
 
 def _tuning_env(ctx):
-    return {
+    env = {
         "OLLAMA_HOST": "127.0.0.1:11434",
         "OLLAMA_CONTEXT_LENGTH": str(ctx),
         "OLLAMA_KEEP_ALIVE": "-1",
@@ -1467,6 +1468,12 @@ def _tuning_env(ctx):
         "OLLAMA_FLASH_ATTENTION": "1",
         "OLLAMA_KV_CACHE_TYPE": "q8_0",
     }
+    if QUIET_MODE:
+        # Fewer threads and one slot keep the CPU cooler, so the fans stay quiet.
+        env["OLLAMA_NUM_THREADS"] = str(max(1, (os.cpu_count() or 2) // 2))
+        env["OLLAMA_NUM_PARALLEL"] = "1"
+        env["OLLAMA_MAX_LOADED_MODELS"] = "1"
+    return env
 
 
 def configure_service(ctx, args):
@@ -1474,6 +1481,8 @@ def configure_service(ctx, args):
     body = "[Service]\n" + "\n".join(
         'Environment="%s=%s"' % (k, v) for k, v in _tuning_env(ctx).items()
     ) + "\n"
+    if QUIET_MODE:
+        body += "Nice=10\n"
     if IS_WINDOWS:
         # Windows Ollama runs as a tray app/service; set user env vars so the
         # next launch picks them up, then restart the process.
@@ -1486,6 +1495,9 @@ def configure_service(ctx, args):
         run("taskkill /IM ollama app.exe /F", timeout=15)
         subprocess.Popen('start "" ollama serve', shell=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if QUIET_MODE:
+            run('powershell -NoProfile -Command "Get-Process ollama -ErrorAction '
+                'SilentlyContinue | ForEach-Object { $_.PriorityClass = \'BelowNormal\' }"')
         ok("Set Ollama env vars (context=%d, q8 KV cache, 1 slot)" % ctx)
         wait_ollama(30)
         return "windows"
@@ -3591,6 +3603,8 @@ def parse_args():
     p.add_argument("--quick", action="store_true",
                    help="finish fast: skip the self-test and Ollama service tuning")
     p.add_argument("--self-review", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--beefy-mode", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--quiet-mode", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--mcp-server", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("command", nargs="?", help=argparse.SUPPRESS)
     p.add_argument("--dry-run", action="store_true", help="print actions, change nothing")
@@ -3639,6 +3653,10 @@ def main():
         return doctor(args)
     if args.quick:
         args.no_test = True
+    global QUIET_MODE
+    QUIET_MODE = bool(getattr(args, "quiet_mode", False))
+    if getattr(args, "beefy_mode", False) and not args.tiny_mode:
+        args.slow_mode = True
 
     if args.choose_apps:
         banner()
@@ -3728,6 +3746,9 @@ def main():
     else:
         ctx = 128000
     out_tokens = output_for(ctx, args)
+    if getattr(args, "beefy_mode", False):
+        ctx = min(32768, max(ctx, 16384))
+        out_tokens = args.output or max(out_tokens, 4096)
 
     if backend["id"] == "ollama":
         if not ensure_model(model, args) and not args.dry_run:
