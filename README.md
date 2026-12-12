@@ -32,7 +32,10 @@ Every push to `main` automatically builds and publishes a new GitHub Release wit
 | Debian/Ubuntu | any | `opencode-local-setup_<version>_all.deb` |
 | Any | any | `opencode-local-setup.py` (run from source, no dependencies) |
 
-Each archive has a matching `.sha256` file. Get the latest release here:
+Each archive has a matching `.sha256` file. Raw executables are attached too
+(`opencode-local-setup-linux-x86_64`, `opencode-local-setup-windows-x86_64.exe`,
+`opencode-local-setup-macos-15-arm64`, ...), so you can download the binary
+directly without extracting an archive. Get the latest release here:
 
 **https://github.com/UsualGothubGeek92735/opencode-local-setup/releases/latest**
 

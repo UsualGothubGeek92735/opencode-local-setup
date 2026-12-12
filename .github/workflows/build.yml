@@ -106,26 +106,28 @@ jobs:
           set -euo pipefail
           chmod +x dist/opencode-local-setup
           OUT="opencode-local-setup-${{ matrix.label }}"
+          cp dist/opencode-local-setup "$OUT"
           tar -czf "${OUT}.tar.gz" -C dist opencode-local-setup
           shasum -a 256 "${OUT}.tar.gz" > "${OUT}.sha256"
+          shasum -a 256 "$OUT" >> "${OUT}.sha256"
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $out = "opencode-local-setup-${{ matrix.label }}"
+          Copy-Item dist/opencode-local-setup.exe "$out.exe"
           Compress-Archive -Path dist/opencode-local-setup.exe -DestinationPath "$out.zip"
-          $hash = (Get-FileHash "$out.zip" -Algorithm SHA256).Hash.ToLower()
-          [IO.File]::WriteAllText("$out.sha256", "$hash  $out.zip`n")
+          $zipHash = (Get-FileHash "$out.zip" -Algorithm SHA256).Hash.ToLower()
+          $exeHash = (Get-FileHash "$out.exe" -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$out.sha256", "$zipHash  $out.zip`n$exeHash  $out.exe`n")
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: opencode-local-setup-${{ matrix.label }}
           path: |
-            opencode-local-setup-*.tar.gz
-            opencode-local-setup-*.zip
-            opencode-local-setup-*.sha256
+            opencode-local-setup-${{ matrix.label }}*
           if-no-files-found: error
 
   deb:
