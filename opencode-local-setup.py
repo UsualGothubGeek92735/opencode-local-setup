@@ -121,6 +121,10 @@ def cursor_reference_file():
     return os.path.join(cursor_dir(), "opencode-local-setup.md")
 
 
+def cursor_self_review_file():
+    return os.path.join(cursor_dir(), "rules", "opencode-local-setup-self-review.mdc")
+
+
 def cursor_installed():
     """True when Cursor (the editor/agent) looks installed on this machine."""
     if os.path.isdir(cursor_dir()):
@@ -1702,6 +1706,12 @@ LOCAL_PROMPT_WINDOWS = (
 
 LOCAL_PROMPT = LOCAL_PROMPT_WINDOWS if IS_WINDOWS else LOCAL_PROMPT_POSIX
 
+SELF_REVIEW_PROMPT = (
+    " Before you answer, check your own work: re-read every file you changed, "
+    "run the command or tests again, look for mistakes and edge cases, and fix "
+    "them. Only claim something works after you verified it."
+)
+
 
 def choose_tool_path():
     options = [
@@ -1736,6 +1746,9 @@ def configure_opencode(backend, model, ctx, out_tokens, args):
     global PLUGIN_FILE
     local = backend["kind"] == "local"
     step(6, "Configuring OpenCode (%s)" % ("local only" if local else backend["label"]))
+    prompt = LOCAL_PROMPT
+    if getattr(args, "self_review", False):
+        prompt += SELF_REVIEW_PROMPT
     targets = config_targets()
     for cfg_dir, cfg_file, plugin_file in targets:
         os.makedirs(cfg_dir, exist_ok=True)
@@ -1774,7 +1787,7 @@ def configure_opencode(backend, model, ctx, out_tokens, args):
                 "mode": "primary",
                 "model": provider_model,
                 "temperature": 0,
-                "prompt": LOCAL_PROMPT,
+                "prompt": prompt,
                 "tools": {
                     "bash": True, "read": True, "write": True, "edit": True,
                     "grep": True, "glob": True, "list": True,
@@ -1787,7 +1800,7 @@ def configure_opencode(backend, model, ctx, out_tokens, args):
             # Also make Build mode work with the local model + run tool.
             desired["agent"]["build"] = {
                 "model": provider_model,
-                "prompt": LOCAL_PROMPT,
+                "prompt": prompt,
                 "tools": {
                     "bash": True, "read": True, "write": True, "edit": True,
                     "grep": True, "glob": True, "list": True,
@@ -2164,6 +2177,27 @@ def _mcp_server_entry():
     return {"command": sys.executable, "args": [exe, "--mcp-server"]}
 
 
+def verify_mcp_tools(args):
+    """Prove the MCP server actually exposes the computer-control tools."""
+    if args.dry_run:
+        return False
+    entry = _mcp_server_entry()
+    argv = [entry["command"]] + list(entry.get("args") or [])
+    payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"
+    try:
+        res = subprocess.run(argv, input=payload, capture_output=True,
+                             text=True, timeout=60)
+        first = (res.stdout or "").strip().splitlines()[0]
+        data = json.loads(first)
+        names = [t.get("name") for t in data.get("result", {}).get("tools", [])]
+        if names:
+            ok("local-run MCP server verified: %s" % ", ".join(names))
+            return True
+    except Exception as exc:  # noqa: BLE001
+        warn("Could not verify the MCP server: %s" % exc)
+    return False
+
+
 def _cursor_base_and_key():
     # Cursor is always pointed at the local Ollama server - never a cloud model.
     return OLLAMA_URL + "/v1", "ollama"
@@ -2255,6 +2289,17 @@ def configure_cursor(backend, model, ctx, out_tokens, args):
     with open(ref_file, "w", encoding="utf-8") as fh:
         fh.write(_cursor_reference_text(backend, model, ctx, out_tokens, mcp_file))
     ok("Wrote Cursor model notes -> %s" % ref_file)
+    if getattr(args, "self_review", False):
+        rule_file = cursor_self_review_file()
+        os.makedirs(os.path.dirname(rule_file), exist_ok=True)
+        with open(rule_file, "w", encoding="utf-8") as fh:
+            fh.write("---\n"
+                     "description: Check your own work before answering\n"
+                     "alwaysApply: true\n"
+                     "---\n\n"
+                     "<!-- opencode-local-setup -->\n"
+                     + SELF_REVIEW_PROMPT.strip() + "\n")
+        ok("Wrote Cursor self-review rule -> %s" % rule_file)
 
 
 # ---------------------------------------------------------------------------
@@ -2316,6 +2361,8 @@ def local_ollama_model(model):
 
 
 def app_installed(app):
+    if app == "opencode":
+        return os.path.isdir(CONFIG_DIR) or bool(shutil.which("opencode"))
     if app == "cursor":
         return cursor_installed()
     if app == "windsurf":
@@ -2575,7 +2622,7 @@ def _cleanup_vscode(path):
     return removed
 
 
-def resolve_targets(args):
+def resolve_targets(args, installed=None):
     choice = (getattr(args, "target", None) or "auto").lower()
     if choice == "both":
         return ["opencode", "cursor"]
@@ -2592,9 +2639,11 @@ def resolve_targets(args):
                 return ["opencode"]
             picked.append(part)
         return picked or ["opencode"]
+    if installed is None:
+        installed = [a for a in ALL_AI_APPS if app_installed(a)]
     targets = ["opencode"]
-    for app in ALL_AI_APPS[1:]:
-        if app_installed(app):
+    for app in installed:
+        if app != "opencode" and app not in targets:
             targets.append(app)
     return targets
 
@@ -2952,6 +3001,9 @@ def do_uninstall(args):
     ref = cursor_reference_file()
     if os.path.exists(ref):
         actions.append(("delete", ref, None))
+    rule = cursor_self_review_file()
+    if os.path.exists(rule) and "opencode-local-setup" in read_file(rule):
+        actions.append(("delete", rule, None))
     if os.path.exists(cursor_mcp_file()):
         actions.append(("cursor-mcp", cursor_mcp_file(), None))
 
@@ -3262,6 +3314,7 @@ def parse_args():
     modes.add_argument("--tiny-mode", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--menu", "--interactive", action="store_true", dest="menu",
                    help="choose interactively: set up, update, or delete/restore")
+    p.add_argument("--self-review", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--mcp-server", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("command", nargs="?", help=argparse.SUPPRESS)
     p.add_argument("--dry-run", action="store_true", help="print actions, change nothing")
@@ -3327,6 +3380,17 @@ def main():
 
     hw = detect_hardware()
     print_hardware(hw)
+
+    # Scan the machine first: which AI apps and Ollama models are installed?
+    installed_apps = [a for a in ALL_AI_APPS if app_installed(a)]
+    info("AI apps detected: %s" % (
+        ", ".join(installed_apps) or "none - OpenCode will be configured"))
+    local_models = sorted(installed_models())
+    if local_models:
+        shown = ", ".join(local_models[:10])
+        if len(local_models) > 10:
+            shown += ", ..."
+        info("Ollama models installed: %s" % shown)
 
     backend = choose_backend(args)
     if backend is None:
@@ -3428,7 +3492,7 @@ def main():
                 warn("%s: %s" % (model, res.get("error")))
             report_tool_test(res)
 
-    targets = resolve_targets(args)
+    targets = resolve_targets(args, installed_apps)
     writers = {
         "opencode": configure_opencode,
         "cursor": configure_cursor,
@@ -3448,6 +3512,9 @@ def main():
             info("Then re-run with --model deepseek-r1:1.5b")
         elif target in writers:
             writers[target](backend, model, ctx, out_tokens, args)
+
+    if any(t == "cursor" or t in MCP_APP_PATHS for t in targets):
+        verify_mcp_tools(args)
 
     if args.clean:
         clean_disk(args)

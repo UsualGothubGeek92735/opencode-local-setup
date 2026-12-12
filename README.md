@@ -16,6 +16,9 @@ OpenCode/Cursor configuration, and proves the model can run a real shell command
   `script.update`) installs the newest GitHub release, `--uninstall` puts
   everything back, and Linux users can install the `.deb` with `sudo apt install`.
 
+> **Heads-up:** this runs a local AI model on your computer. CPU/GPU usage can
+> spike, the machine may get hot, and your fans may get loud - that is normal.
+
 ## Download prebuilt binaries
 
 Every push to `main` automatically builds and publishes a new GitHub Release with:
