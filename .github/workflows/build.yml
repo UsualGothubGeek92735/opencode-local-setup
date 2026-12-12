@@ -175,7 +175,7 @@ jobs:
 
   release:
     name: release
-    needs: [build, deb]
+    needs: [build, deb, test]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
