@@ -275,6 +275,15 @@ same local Ollama model - no cloud keys are involved:
 | `continue` | `~/.continue/config.json` (OpenAI-compatible Ollama model) |
 | `aider` | `~/.aider.conf.yml` (OpenAI-compatible Ollama model) |
 | `vscode` | VS Code `settings.json` (Cline pointed at Ollama) |
+| `gemini` | `~/.gemini/settings.json` (`local-run` MCP tools) |
+| `claude` | `~/.claude.json` (`local-run` MCP tools) |
+| `openclaw` | `~/.openclaw/openclaw.json` (`local-run` MCP tools) |
+| `antigravity` | `~/.antigravity/mcp.json` (`local-run` MCP tools) |
+| `deepseek` | Note only: DeepSeek apps are cloud; use a DeepSeek model through Ollama |
+
+Claude Code and Gemini CLI keep their own hosted model, but get the local
+`local-run` MCP tools; no cloud API keys are written by this script. MCP entries
+are merged into the app's existing config, so app updates do not lose settings.
 
 Examples:
 

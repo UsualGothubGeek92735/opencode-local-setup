@@ -2261,8 +2261,19 @@ def configure_cursor(backend, model, ctx, out_tokens, args):
 # other AI apps: point them at the same local Ollama model
 # ---------------------------------------------------------------------------
 
-EXTRA_AI_APPS = ["windsurf", "zed", "continue", "aider", "vscode"]
+EXTRA_AI_APPS = ["windsurf", "zed", "continue", "aider", "vscode",
+                 "gemini", "claude", "openclaw", "antigravity", "deepseek"]
 ALL_AI_APPS = ["opencode", "cursor"] + EXTRA_AI_APPS
+
+# Agent apps that take an MCP server entry: app id -> (label, config path).
+MCP_APP_PATHS = {
+    "windsurf": ("Windsurf", lambda: windsurf_mcp_file()),
+    "gemini": ("Gemini CLI", lambda: os.path.join(HOME, ".gemini", "settings.json")),
+    "claude": ("Claude Code", lambda: os.path.join(HOME, ".claude.json")),
+    "openclaw": ("OpenClaw", lambda: os.path.join(HOME, ".openclaw", "openclaw.json")),
+    "antigravity": ("Google Antigravity",
+                    lambda: os.path.join(HOME, ".antigravity", "mcp.json")),
+}
 
 
 def zed_settings_file():
@@ -2321,6 +2332,19 @@ def app_installed(app):
     if app == "vscode":
         return (os.path.isdir(os.path.dirname(vscode_settings_file()))
                 or bool(shutil.which("code")))
+    if app == "gemini":
+        return os.path.isdir(os.path.join(HOME, ".gemini")) or bool(shutil.which("gemini"))
+    if app == "claude":
+        return (os.path.exists(os.path.join(HOME, ".claude.json"))
+                or bool(shutil.which("claude")))
+    if app == "openclaw":
+        return (os.path.isdir(os.path.join(HOME, ".openclaw"))
+                or bool(shutil.which("openclaw")))
+    if app == "antigravity":
+        return (os.path.isdir(os.path.join(HOME, ".antigravity"))
+                or bool(shutil.which("antigravity")))
+    if app == "deepseek":
+        return False
     return False
 
 
@@ -2471,12 +2495,13 @@ def cleanup_extra_apps(args):
     """Undo the changes made to other AI apps (used by --uninstall)."""
     done = []
     checks = [
-        ("Windsurf MCP", windsurf_mcp_file(), _remove_mcp_entry),
         ("Zed", zed_settings_file(), _cleanup_zed),
         ("Continue.dev", continue_config_file(), _cleanup_continue),
         ("Aider", aider_config_file(), _cleanup_aider),
         ("VS Code (Cline)", vscode_settings_file(), _cleanup_vscode),
     ]
+    checks += [(label + " MCP", path_fn(), _remove_mcp_entry)
+               for label, path_fn in MCP_APP_PATHS.values()]
     for label, path, fn in checks:
         try:
             if fn(path):
@@ -2930,9 +2955,11 @@ def do_uninstall(args):
     if os.path.exists(cursor_mcp_file()):
         actions.append(("cursor-mcp", cursor_mcp_file(), None))
 
-    extra_paths = [p for p in (windsurf_mcp_file(), zed_settings_file(),
-                              continue_config_file(), aider_config_file(),
-                              vscode_settings_file()) if os.path.exists(p)]
+    extra_paths = [p for p in (
+        [zed_settings_file(), continue_config_file(), aider_config_file(),
+         vscode_settings_file()]
+        + [path_fn() for _label, path_fn in MCP_APP_PATHS.values()])
+        if os.path.exists(p)]
     if extra_paths:
         actions.append(("extra-apps", ", ".join(extra_paths), None))
 
@@ -3227,7 +3254,8 @@ def parse_args():
                    help="check GitHub for a newer release and exit")
     p.add_argument("--target", default="auto",
                    help="apps to configure: auto, all, or a comma list of "
-                        "opencode, cursor, windsurf, zed, continue, aider, vscode")
+                        "opencode, cursor, windsurf, zed, continue, aider, vscode, "
+                        "gemini, claude, openclaw, antigravity, deepseek")
     modes = p.add_mutually_exclusive_group()
     # Set by the companion app; not part of the public CLI surface.
     modes.add_argument("--slow-mode", action="store_true", help=argparse.SUPPRESS)
@@ -3410,8 +3438,14 @@ def main():
         "vscode": configure_vscode,
     }
     for target in targets:
-        if target == "windsurf":
-            configure_mcp_app("Windsurf", windsurf_mcp_file(), args)
+        if target in MCP_APP_PATHS:
+            label, path_fn = MCP_APP_PATHS[target]
+            configure_mcp_app(label, path_fn(), args)
+        elif target == "deepseek":
+            step(7, "DeepSeek")
+            info("DeepSeek apps use their own cloud service; nothing local to point at Ollama.")
+            info("For local DeepSeek models: ollama pull deepseek-r1:1.5b")
+            info("Then re-run with --model deepseek-r1:1.5b")
         elif target in writers:
             writers[target](backend, model, ctx, out_tokens, args)
 
