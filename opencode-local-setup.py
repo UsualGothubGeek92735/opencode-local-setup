@@ -97,7 +97,7 @@ CONFIG_FILE = os.path.join(CONFIG_DIR, "opencode.jsonc")
 PLUGIN_FILE = os.path.join(CONFIG_DIR, "plugin", "local-run.js")
 OLLAMA_URL = "http://127.0.0.1:11434"
 
-VERSION = "0.2.0"
+VERSION = "0.2.26"
 REPO = "UsualGothubGeek92735/opencode-local-setup"
 RELEASES_API = "https://api.github.com/repos/%s/releases/latest" % REPO
 RELEASES_PAGE = "https://github.com/%s/releases/latest" % REPO
