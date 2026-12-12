@@ -2352,6 +2352,16 @@ def aider_config_file():
     return os.path.join(HOME, ".aider.conf.yml")
 
 
+def claude_desktop_file():
+    if IS_WINDOWS:
+        base = os.environ.get("APPDATA") or os.path.join(HOME, "AppData", "Roaming")
+        return os.path.join(base, "Claude", "claude_desktop_config.json")
+    if IS_MAC:
+        return os.path.join(HOME, "Library", "Application Support", "Claude",
+                            "claude_desktop_config.json")
+    return os.path.join(HOME, ".config", "Claude", "claude_desktop_config.json")
+
+
 def windsurf_mcp_file():
     return os.path.join(HOME, ".codeium", "windsurf", "mcp_config.json")
 
@@ -2758,6 +2768,7 @@ def cleanup_extra_apps(args):
     ]
     checks += [(label + " MCP", path_fn(), _remove_mcp_entry)
                for label, path_fn in MCP_APP_PATHS.values()]
+    checks.append(("Claude Desktop MCP", claude_desktop_file(), _remove_mcp_entry))
     for label, path, fn in checks:
         try:
             if fn(path):
@@ -3226,7 +3237,8 @@ def do_uninstall(args):
     extra_paths = [p for p in (
         [zed_settings_file(), continue_config_file(), aider_config_file(),
          vscode_settings_file()]
-        + [path_fn() for _label, path_fn in MCP_APP_PATHS.values()])
+        + [path_fn() for _label, path_fn in MCP_APP_PATHS.values()]
+        + [claude_desktop_file()])
         if os.path.exists(p)]
     if extra_paths:
         actions.append(("extra-apps", ", ".join(extra_paths), None))
@@ -3825,6 +3837,8 @@ def main():
         if target in MCP_APP_PATHS:
             label, path_fn = MCP_APP_PATHS[target]
             configure_mcp_app(label, path_fn(), args)
+            if target == "claude":
+                configure_mcp_app("Claude Desktop", claude_desktop_file(), args)
         elif target == "deepseek":
             step(7, "DeepSeek")
             info("DeepSeek apps use their own cloud service; nothing local to point at Ollama.")
