@@ -40,6 +40,7 @@ Usage
   python3 opencode-local-setup.py --target both          # OpenCode + Cursor
   python3 opencode-local-setup.py --check-update
   python3 opencode-local-setup.py --update               # newest GitHub release
+  python3 opencode-local-setup.py script.update          # same, easy to remember
   python3 opencode-local-setup.py --install
   python3 opencode-local-setup.py --uninstall --yes      # undo everything
   python3 opencode-local-setup.py --menu                 # choose: setup/update/delete
@@ -61,6 +62,7 @@ Options
   --uninstall      remove the script and undo the generated OpenCode/Cursor setup
   --update         download and install the newest GitHub release of this script
   --check-update   check GitHub for a newer release and exit
+  (also: opencode-local-setup script.update  /  script.update when installed)
   --clean          remove known-safe caches + vacuum apt/journal
   --prune          remove installed Ollama models other than the chosen one
   --no-test        skip the live tool-calling self-test
@@ -246,7 +248,7 @@ def step(num, title):
 
 def banner():
     print(col("+==================================================================+", "cyan"))
-    print(col("|  OpenCode  ->  any supported AI (local or cloud)                  |", "cyan"))
+    print(col("|  OpenCode  ->  local Ollama models only                          |", "cyan"))
     print(col("|  detect / install / pick model / tune / configure / prove it acts |", "cyan"))
     print(col("+==================================================================+", "cyan"))
 
@@ -899,9 +901,17 @@ BACKEND_ALIASES = {
 LOCAL_ORDER = ["ollama", "lmstudio", "llamacpp", "localai", "jan",
                "vllm", "koboldcpp", "textgen"]
 
+# This tool is for local Ollama models only: no cloud providers and no API
+# keys are ever read or written. Set to False to re-enable the other backends.
+OLLAMA_ONLY = True
+
 
 def all_backends():
     out = {}
+    if OLLAMA_ONLY:
+        cfg = dict(LOCAL_BACKENDS["ollama"])
+        cfg.update(id="ollama", kind="local")
+        return {"ollama": cfg}
     for bid, cfg in LOCAL_BACKENDS.items():
         d = dict(cfg)
         d.update(id=bid, kind="local")
@@ -1120,17 +1130,23 @@ def list_backends():
     print(col("Supported AI backends / providers", "bold"))
     print("\n%s" % col("Local - free, private, limited by this CPU/GPU:", "cyan"))
     for bid in LOCAL_ORDER:
-        b = backends[bid]
+        b = backends.get(bid)
+        if not b:
+            continue
         status = col("ready", "green") if backend_detected(b) else col("not detected", "dim")
         print("   %-11s %-36s [%s]" % (bid, b["label"], status))
-    print("\n%s" % col("Cloud - fast, uses API tokens/credits:", "cyan"))
-    for bid, b in backends.items():
-        if b["kind"] != "cloud":
-            continue
-        status = col("key set", "green") if backend_detected(b) else col("no key", "dim")
-        print("   %-11s %-36s [%s]  env=%s" % (bid, b["label"], status, b.get("env")))
-    print("\nUse: --backend NAME   (default: auto-detect a local runtime, then Ollama)")
-    print("Any other AI: --backend custom with OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL")
+    if any(b["kind"] == "cloud" for b in backends.values()):
+        print("\n%s" % col("Cloud - fast, uses API tokens/credits:", "cyan"))
+        for bid, b in backends.items():
+            if b["kind"] != "cloud":
+                continue
+            status = col("key set", "green") if backend_detected(b) else col("no key", "dim")
+            print("   %-11s %-36s [%s]  env=%s" % (bid, b["label"], status, b.get("env")))
+    print("\nUse: --backend NAME   (default: local Ollama)")
+    if not OLLAMA_ONLY:
+        print("Any other AI: --backend custom with OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL")
+    else:
+        print("This build uses local Ollama models only - no cloud providers or API keys.")
 
 
 def print_generic_fitness(hw, backend):
@@ -2127,28 +2143,32 @@ def _mcp_server_entry():
     return {"command": sys.executable, "args": [exe, "--mcp-server"]}
 
 
-def _cursor_base_and_key(backend):
-    if backend["kind"] == "cloud":
-        base = (backend.get("api_url") or "").rstrip("/")
-        key = "$%s" % backend.get("env")
-        return base, key
-    base = backend_url(backend, "/v1")
-    key = backend.get("api_key")
-    if not key or key == "none":
-        key = "ollama" if backend["id"] == "ollama" else "none"
-    return base, key
+def _cursor_base_and_key():
+    # Cursor is always pointed at the local Ollama server - never a cloud model.
+    return OLLAMA_URL + "/v1", "ollama"
+
+
+def _cursor_ollama_model(model):
+    """Pick a local Ollama model for Cursor (never a cloud model id)."""
+    have = sorted(installed_models())
+    if model in have:
+        return model
+    if have:
+        return pick_unknown_model(have)
+    return MODEL_LADDER[0][0]
 
 
 def _cursor_reference_text(backend, model, ctx, out_tokens, mcp_file):
-    base, key = _cursor_base_and_key(backend)
+    base, key = _cursor_base_and_key()
+    cursor_model = _cursor_ollama_model(model)
     lines = [
         "# Cursor + opencode-local-setup",
         "",
         "Generated by opencode-local-setup %s on %s." % (
             VERSION, time.strftime("%Y-%m-%d %H:%M")),
         "",
-        "Cursor is configured to use the model this script set up",
-        "(%s: %s), not a Cursor-hosted model." % (backend["label"], model),
+        "Cursor uses your local Ollama model (`%s`)." % cursor_model,
+        "It never uses Cursor-hosted or cloud models.",
         "",
         "## Agent tool (MCP)",
         "",
@@ -2159,32 +2179,24 @@ def _cursor_reference_text(backend, model, ctx, out_tokens, mcp_file):
         "3. In Agent mode the model can call `run` (shell), `read_file`,",
         "   `write_file`, `edit_file` and `list_dir` on this computer.",
         "",
-        "## Point Cursor at the model (required)",
+        "## Point Cursor at Ollama (required)",
         "",
         "Cursor Settings -> Models:",
         "",
         "| Field | Value |",
         "| --- | --- |",
-        "| Provider | %s |" % backend["label"],
-        "| Model | `%s` |" % model,
+        "| Provider | Ollama (local) |",
+        "| Model | `%s` |" % cursor_model,
         "| Context | %d tokens (output %d) |" % (ctx, out_tokens),
-    ]
-    if base:
-        lines.append("| Override OpenAI Base URL | `%s` |" % base)
-    if key:
-        lines.append("| OpenAI API key | `%s` |" % key)
-    lines += [
+        "| Override OpenAI Base URL | `%s` |" % base,
+        "| OpenAI API key | `%s` |" % key,
         "",
         "Turn ON the OpenAI-compatible override and enter the values above,",
         "then disable/ignore Cursor's built-in models for this workspace.",
+        "The model runs locally through Ollama, so no Cursor model credits",
+        "or cloud API keys are used.",
+        "",
     ]
-    if backend["kind"] == "local":
-        lines.append("The model runs locally through %s, so no Cursor model credits are used."
-                     % backend["label"])
-    else:
-        lines.append("Cursor calls %s with your API key, not a Cursor-hosted model."
-                     % backend["label"])
-    lines.append("")
     return "\n".join(lines)
 
 
@@ -2431,10 +2443,10 @@ def summary(backend, model, ctx, out_tokens, hw, service, targets=None):
         print("   %d. Keep your API key in %s (the config references it)." % (nxt, backend.get("env")))
         nxt += 1
     if "cursor" in targets:
+        cursor_base, cursor_key = _cursor_base_and_key()
         print("   %d. Cursor: Settings -> Models, enable the OpenAI-compatible override," % nxt)
         print("      Base URL = %s, key = %s, model = %s" % (
-            _cursor_base_and_key(backend)[0] or "<provider URL>",
-            _cursor_base_and_key(backend)[1] or "<key>", model))
+            cursor_base, cursor_key, _cursor_ollama_model(model)))
         print("      Then Settings -> Tools & MCP -> enable 'local-run' and restart Cursor.")
     print()
     if backend["kind"] == "local":
@@ -2455,6 +2467,27 @@ def install_target_path():
         return os.path.join(base, "Programs", "opencode-local-setup", name)
     base = os.path.join(HOME, ".local", "bin")
     return os.path.join(base, name)
+
+
+def update_command_path():
+    name = "script.update.cmd" if IS_WINDOWS else "script.update"
+    return os.path.join(os.path.dirname(install_target_path()), name)
+
+
+def write_update_command():
+    """Install a tiny `script.update` wrapper next to the program."""
+    path = update_command_path()
+    target = os.path.basename(install_target_path())
+    if IS_WINDOWS:
+        body = '@echo off\r\n"%~dp0%s" --update %%*\r\n' % target
+    else:
+        body = '#!/bin/sh\nexec "$(dirname "$0")/%s" --update "$@"\n' % target
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(body)
+    if not IS_WINDOWS:
+        os.chmod(path, 0o755)
+    return path
 
 
 def current_program_path():
@@ -2478,6 +2511,8 @@ def do_install(args):
     if not IS_WINDOWS:
         os.chmod(dst, 0o755)
     ok("Installed to %s" % dst)
+    wrapper = write_update_command()
+    ok("Installed update command -> %s" % wrapper)
     parent = os.path.dirname(dst)
     path_env = os.environ.get("PATH", "")
     if parent not in path_env.split(os.pathsep):
@@ -2540,6 +2575,9 @@ def do_uninstall(args):
     dst = install_target_path()
     if os.path.exists(dst):
         actions.append(("delete", dst, None))
+    wrapper = update_command_path()
+    if os.path.exists(wrapper):
+        actions.append(("delete", wrapper, None))
     for _cfg_dir, cfg_file, plugin_file in config_targets():
         if os.path.exists(plugin_file):
             actions.append(("delete", plugin_file, None))
@@ -2843,6 +2881,7 @@ def parse_args():
     p.add_argument("--menu", "--interactive", action="store_true", dest="menu",
                    help="choose interactively: set up, update, or delete/restore")
     p.add_argument("--mcp-server", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("command", nargs="?", help=argparse.SUPPRESS)
     p.add_argument("--dry-run", action="store_true", help="print actions, change nothing")
     p.add_argument("-y", "--yes", action="store_true", help="assume yes for prompts")
     return p.parse_args()
@@ -2853,6 +2892,15 @@ def main():
     if args.mcp_server:
         # Cursor launches this as a stdio MCP server: stdout must stay clean.
         return run_mcp_server()
+    cmd = (getattr(args, "command", None) or "").strip().lower()
+    if cmd in ("update", "script.update", "script-update"):
+        args.update = True
+    elif cmd in ("delete", "uninstall", "script.delete", "script-delete"):
+        args.uninstall = True
+    elif cmd:
+        fail("Unknown command: %s" % args.command)
+        info("Try: script.update, script.delete, or --help")
+        return 1
     if args.base_url:
         os.environ["OPENAI_BASE_URL"] = args.base_url
     if args.api_key_env:

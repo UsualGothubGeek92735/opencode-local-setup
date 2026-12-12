@@ -39,6 +39,43 @@ mkdir -p "$WORK/DEBIAN" \
 install -m 0755 "$SCRIPT" "$WORK/usr/bin/$PKG"
 install -m 0644 "$ROOT/README.md" "$WORK/usr/share/doc/$PKG/README.md"
 
+# script.update: update from the latest GitHub release, for every install type.
+cat > "$WORK/usr/bin/script.update" <<'EOF'
+#!/bin/sh
+# Update opencode-local-setup from the latest GitHub release.
+set -e
+PROG=/usr/bin/opencode-local-setup
+REPO=UsualGothubGeek92735/opencode-local-setup
+if command -v dpkg >/dev/null 2>&1 && dpkg -s opencode-local-setup >/dev/null 2>&1; then
+  TMP=$(mktemp -d)
+  trap 'rm -rf "$TMP"' EXIT
+  URL=$(python3 - "$REPO" <<'PY'
+import json, sys, urllib.request
+repo = sys.argv[1]
+req = urllib.request.Request(
+    "https://api.github.com/repos/%s/releases/latest" % repo,
+    headers={"User-Agent": "opencode-local-setup"})
+rel = json.load(urllib.request.urlopen(req, timeout=15))
+for asset in rel.get("assets", []):
+    if asset.get("name", "").endswith("_all.deb"):
+        print(asset["browser_download_url"])
+        break
+PY
+)
+  if [ -n "$URL" ]; then
+    echo "Downloading the newest package ..."
+    python3 - "$URL" "$TMP/opencode-local-setup.deb" <<'PY'
+import sys, urllib.request
+urllib.request.urlretrieve(sys.argv[1], sys.argv[2])
+PY
+    sudo apt install -y "$TMP/opencode-local-setup.deb"
+    exit $?
+  fi
+fi
+exec "$PROG" --update "$@"
+EOF
+chmod 0755 "$WORK/usr/bin/script.update"
+
 SIZE="$(du -sk "$WORK" | cut -f1)"
 cat > "$WORK/DEBIAN/control" <<EOF
 Package: $PKG

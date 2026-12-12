@@ -1,20 +1,18 @@
 # opencode-local-setup
 
 One-shot setup that makes [OpenCode](https://opencode.ai) - and
-[Cursor](https://cursor.com)'s agent - work with almost any AI: local runtimes
-or cloud APIs. It detects your hardware, picks a model that fits, tunes the
-runtime, writes valid OpenCode/Cursor configuration, and proves the model can
-run a real shell command.
+[Cursor](https://cursor.com)'s agent - use **local Ollama models**. It detects
+your hardware, installs and tunes Ollama, picks a model that fits, writes valid
+OpenCode/Cursor configuration, and proves the model can run a real shell command.
 
-- **Local = free and private** (Ollama, llama.cpp, LM Studio, vLLM, LocalAI, Jan, ...)
-- **Cloud = fast, uses API credits** (OpenAI, Anthropic, Google, Groq, OpenRouter, DeepSeek, ...)
-- **Anything else** that speaks the OpenAI API works through the `custom` backend.
-- **Cursor** is pointed at the same model (Ollama by default) and gets an MCP
-  server with `run`, `read_file`, `write_file`, `edit_file` and `list_dir`, so
-  the local model can do real work on your computer.
-- **Windows 11** (and 10), Linux and macOS are supported. `--update` installs the
-  newest GitHub release, `--uninstall` puts everything back, and Linux users can
-  install the `.deb` with `sudo apt install`.
+- **Local Ollama only** - no cloud providers and no API keys are ever read or
+  written. Everything runs on your machine.
+- **Cursor** is pointed at the same local Ollama model and gets an MCP server
+  with `run`, `read_file`, `write_file`, `edit_file` and `list_dir`, so the local
+  model can do real work on your computer.
+- **Windows 11** (and 10), Linux and macOS are supported. `--update` (or
+  `script.update`) installs the newest GitHub release, `--uninstall` puts
+  everything back, and Linux users can install the `.deb` with `sudo apt install`.
 
 ## Download prebuilt binaries
 
@@ -147,21 +145,23 @@ version.) Remove it with `sudo apt remove opencode-local-setup`.
 ## Quick start
 
 ```bash
-# Auto-detect a local runtime, install/start it, pick a model, and configure OpenCode
+# Auto-detect Ollama, install/start it, pick a model, and configure OpenCode
 ./opencode-local-setup
 
-# See every supported backend
+# See what is available on this machine
 ./opencode-local-setup --list-backends
 
-# Force a backend
-./opencode-local-setup --backend lmstudio
-./opencode-local-setup --backend openai --model gpt-4o-mini
+# Force a specific Ollama model
+./opencode-local-setup --backend ollama --model qwen2.5:1.5b
 
-# Any OpenAI-compatible API
-export OPENAI_BASE_URL=https://api.example.com/v1
-export OPENAI_API_KEY=...
-export OPENAI_MODEL=my-model
-./opencode-local-setup --backend custom
+# Configure Cursor too (uses the same local Ollama model)
+./opencode-local-setup --target both
+
+# Interactive menu: set up, update, or delete/restore
+./opencode-local-setup --menu
+
+# Update to the newest GitHub release (or run: script.update)
+./opencode-local-setup script.update
 
 # Preview without changing anything
 ./opencode-local-setup --dry-run
@@ -169,51 +169,14 @@ export OPENAI_MODEL=my-model
 
 ## Supported backends
 
-### Local (free, private)
+This build uses **local Ollama only**:
 
 | ID | Runtime |
 | --- | --- |
-| `ollama` | Ollama (installed and tuned automatically) |
-| `llamacpp` | llama.cpp `llama-server` |
-| `lmstudio` | LM Studio local server |
-| `vllm` | vLLM |
-| `localai` | LocalAI |
-| `jan` | Jan local API server |
-| `textgen` | Text Generation WebUI (oobabooga) |
-| `koboldcpp` | KoboldCpp |
+| `ollama` | Ollama (installed, tuned and used automatically) |
 
-### Cloud (fast, uses tokens/credits)
-
-| ID | Provider | Key environment variable |
-| --- | --- | --- |
-| `custom` | Any OpenAI-compatible API | `OPENAI_API_KEY` + `OPENAI_BASE_URL` |
-| `openai` | OpenAI | `OPENAI_API_KEY` |
-| `anthropic` | Anthropic Claude | `ANTHROPIC_API_KEY` |
-| `google` | Google Gemini | `GOOGLE_GENERATIVE_AI_API_KEY` |
-| `groq` | Groq | `GROQ_API_KEY` |
-| `openrouter` | OpenRouter | `OPENROUTER_API_KEY` |
-| `deepseek` | DeepSeek | `DEEPSEEK_API_KEY` |
-| `mistral` | Mistral AI | `MISTRAL_API_KEY` |
-| `xai` | xAI Grok | `XAI_API_KEY` |
-| `cerebras` | Cerebras | `CEREBRAS_API_KEY` |
-| `togetherai` | Together AI | `TOGETHERAI_API_KEY` |
-
-Automatic selection prefers a working local runtime, then a cloud key already in
-the environment. Use `--local-only` to forbid cloud providers.
-
-### Any other AI
-
-Use `custom` for OpenAI-compatible endpoints such as self-hosted gateways,
-Perplexity-style APIs, or a company proxy:
-
-```bash
-./opencode-local-setup --backend custom \
-  --base-url https://api.example.com/v1 \
-  --model my-model
-```
-
-Set `OPENAI_API_KEY` when the endpoint needs a key. If the provider exposes
-`/v1/models`, the script can pick a model automatically. Otherwise pass `--model`.
+No cloud providers are configured and no API keys are read or written.
+`--list-backends` shows what is available on your machine.
 
 ## How model selection works
 
@@ -222,22 +185,23 @@ generation speed and time-to-first-token. It picks the largest model that fits t
 machine and is expected to be usable, and falls back to smaller models when tool
 calling fails. `--model` always overrides the automatic choice.
 
-Local models are judged as `GOOD`, `USABLE`, `SLOW`, or `NOT RECOMMENDED`. Cloud
-providers skip the hardware verdict because the model runs on the provider.
+Local models are judged as `GOOD`, `USABLE`, `SLOW`, or `NOT RECOMMENDED` for
+this machine's CPU/GPU.
 
 ## Options
 
 | Option | Meaning |
 | --- | --- |
-| `--backend NAME` | Force a backend/provider (see `--list-backends`) |
-| `--list-backends` | List local runtimes and cloud providers, then exit |
-| `--local-only` | Never auto-select a cloud provider |
-| `--model TAG` | Override the automatically picked model |
-| `--base-url URL` | OpenAI-compatible base URL for `custom` |
-| `--api-key-env VAR` | Environment variable holding the `custom` key |
+| `--backend NAME` | Force a backend (only `ollama` in this build) |
+| `--list-backends` | List what is available on this machine, then exit |
+| `--local-only` | Accepted for compatibility (always on) |
+| `--model TAG` | Override the automatically picked Ollama model |
+| `--base-url URL` | Ignored (local Ollama only) |
+| `--api-key-env VAR` | Ignored (local Ollama only) |
 | `--context N` | Override context length |
 | `--output N` | Override maximum output tokens |
 | `--target T` | `auto` (default), `opencode`, `cursor`, or `both` |
+| `--menu` | Choose interactively: set up, update, or delete/restore |
 | `--clean` | Remove known-safe caches and vacuum apt/journal logs |
 | `--prune` | Remove Ollama models other than the chosen one |
 | `--no-test` | Skip the live tool-call self-test |
@@ -252,18 +216,18 @@ providers skip the hardware verdict because the model runs on the provider.
 ## What it writes
 
 - OpenCode config at `~/.config/opencode/opencode.jsonc` (backed up before changes).
-- For local backends, a `run` plugin at `~/.config/opencode/plugin/local-run.js`
-  that gives small models a reliable shell-command tool.
+- A `run` plugin at `~/.config/opencode/plugin/local-run.js` that gives small
+  local models a reliable shell-command tool.
 - When Cursor is installed (or with `--target cursor`/`both`): `~/.cursor/mcp.json`
   registers the `local-run` MCP server, and `~/.cursor/opencode-local-setup.md`
   records the Ollama base URL, key and model to enable in Cursor's Models settings.
 - Ollama tuning for low-memory CPUs: context size, quantized KV cache, one slot.
-- No cloud keys are written into the config; it references `{env:...}` instead.
+- No API keys are read or written anywhere.
 
 ## Cursor
 
-Cursor is pointed at the same model as OpenCode - the Ollama model by default -
-instead of a Cursor-hosted model:
+Cursor is pointed at your local Ollama model - never a Cursor-hosted or cloud
+model:
 
 1. The script registers a `local-run` MCP server in `~/.cursor/mcp.json`.
 2. It writes `~/.cursor/opencode-local-setup.md` with the exact values.
@@ -280,19 +244,22 @@ has - without Cursor model credits. `--target cursor` configures only Cursor;
 ## Updating and removing
 
 - `--check-update` compares the installed version with the newest GitHub release.
-- `--update` downloads the matching release asset, verifies its SHA-256 when one
-  is published, backs up the old copy, and installs the new one. A copy managed
-  by apt is left alone (use `sudo apt update && sudo apt upgrade`).
-- `--uninstall` removes the installed copy, restores the newest backed-up
-  OpenCode config, removes the generated plugin and Cursor MCP entry, and tells
-  you if an apt package still needs `sudo apt remove opencode-local-setup`.
+- `--update` (or `opencode-local-setup script.update`, or the installed
+  `script.update` command) downloads the matching release asset, verifies its
+  SHA-256 when one is published, backs up the old copy, and installs the new one.
+  A copy managed by apt is left alone (use `sudo apt update && sudo apt upgrade`).
+- `--menu` lets you pick set up / update / delete interactively.
+- `--uninstall` removes the installed copy and the `script.update` helper,
+  restores the oldest backed-up OpenCode config (the state before this tool ever
+  touched it), removes the generated plugin and Cursor MCP entry, and tells you if
+  an apt package still needs `sudo apt remove opencode-local-setup`.
 
 ## Security
 
 This tool configures an AI agent that can execute shell commands on your machine,
 including `apt`, `dd`, and `mkfs`. That is intentional, but it is powerful. Review
-the generated config and plugin before use. Cloud backends do not install the local
-`run` plugin, and API keys stay in environment variables.
+the generated config and plugin before use. No API keys are involved: everything
+runs through local Ollama.
 
 ## Build from source
 
@@ -329,6 +296,21 @@ A `.gitlab-ci.yml` fallback is included for GitLab runners. GitLab CI cannot alw
 provide the same macOS/Windows runner labels as GitHub-hosted runners.
 
 ## Updates
+
+### 2026-12-11 (local Ollama only, script.update, menu)
+
+- **Local Ollama only.** Cloud providers are disabled: the script no longer
+  reads or writes API keys, and Cursor is always pointed at the local Ollama
+  server (`http://127.0.0.1:11434/v1`, key `ollama`).
+- **`script.update`.** Run `opencode-local-setup script.update`, or use the
+  installed `script.update` helper (created by `--install` and shipped in the
+  `.deb`), to install the newest GitHub release. On an apt install it downloads
+  the newest `.deb` and asks apt to install it.
+- **`--menu`.** Interactive choice between setting up, updating, and deleting /
+  restoring the previous AI configuration.
+- Deleting restores the *oldest* OpenCode config backup (the state before this
+  tool ever touched it) and exits cleanly with no error output when there is
+  nothing to remove.
 
 ### 2026-12-10 (Cursor, Windows 11, updates, apt package)
 
