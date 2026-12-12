@@ -2311,7 +2311,7 @@ def configure_cursor(backend, model, ctx, out_tokens, args):
 
 EXTRA_AI_APPS = ["windsurf", "zed", "continue", "aider", "vscode",
                  "gemini", "claude", "openclaw", "antigravity", "deepseek",
-                 "base44", "web"]
+                 "base44", "web", "terminal"]
 ALL_AI_APPS = ["opencode", "cursor"] + EXTRA_AI_APPS
 
 # Agent apps that take an MCP server entry: app id -> (label, config path).
@@ -2515,7 +2515,7 @@ def app_installed(app):
     if app == "antigravity":
         return (os.path.isdir(os.path.join(HOME, ".antigravity"))
                 or bool(shutil.which("antigravity")))
-    if app in ("deepseek", "base44", "web"):
+    if app in ("deepseek", "base44", "web", "terminal"):
         return False
     return False
 
@@ -2664,6 +2664,40 @@ def configure_web_ai(target, backend, model, ctx, out_tokens, args):
     ok("Wrote web AI profile -> %s" % path)
     info("Paste: base URL %s, key %s, model %s" % (
         profile["openai_base_url"], profile["api_key"], chosen))
+
+
+def terminal_profile_file():
+    name = "terminal-ai.ps1" if IS_WINDOWS else "terminal-ai.sh"
+    return os.path.join(HOME, ".config", "opencode-local-setup", name)
+
+
+def configure_terminal(backend, model, ctx, out_tokens, args):
+    """Write a shell profile that points terminal AI tools at local Ollama."""
+    step(7, "Configuring terminal AI")
+    chosen = local_ollama_model(model)
+    path = terminal_profile_file()
+    if IS_WINDOWS:
+        body = ('$env:OPENAI_BASE_URL = "%s/v1"\n'
+                '$env:OPENAI_API_KEY = "ollama"\n'
+                '$env:OPENAI_MODEL = "%s"\n'
+                'function ai { ollama run "%s" @args }\n' % (OLLAMA_URL, chosen, chosen))
+    else:
+        body = ('export OPENAI_BASE_URL="%s/v1"\n'
+                'export OPENAI_API_KEY="ollama"\n'
+                'export OPENAI_MODEL="%s"\n'
+                'ai() { ollama run "%s" "$@"; }\n' % (OLLAMA_URL, chosen, chosen))
+    if args.dry_run:
+        warn("Dry-run: would write %s" % path)
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("# opencode-local-setup: terminal AI profile\n" + body)
+    ok("Wrote terminal AI profile -> %s" % path)
+    if IS_WINDOWS:
+        info("Activate with: . %s" % path)
+    else:
+        info("Activate with: source %s" % path)
+    info("Then use: ai   (Ollama chat), or any CLI that reads OPENAI_BASE_URL.")
 
 
 def configure_vscode(backend, model, ctx, out_tokens, args):
@@ -3170,6 +3204,9 @@ def do_uninstall(args):
     webprofile = web_profile_file()
     if os.path.exists(webprofile):
         actions.append(("delete", webprofile, None))
+    termprofile = terminal_profile_file()
+    if os.path.exists(termprofile):
+        actions.append(("delete", termprofile, None))
     if os.path.exists(cursor_mcp_file()):
         actions.append(("cursor-mcp", cursor_mcp_file(), None))
 
@@ -3762,6 +3799,8 @@ def main():
             info("Then re-run with --model deepseek-r1:1.5b")
         elif target in ("base44", "web"):
             configure_web_ai(target, backend, model, ctx, out_tokens, args)
+        elif target == "terminal":
+            configure_terminal(backend, model, ctx, out_tokens, args)
         elif target in writers:
             writers[target](backend, model, ctx, out_tokens, args)
 
