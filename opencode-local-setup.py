@@ -2324,7 +2324,7 @@ def configure_cursor(backend, model, ctx, out_tokens, args):
 EXTRA_AI_APPS = ["windsurf", "zed", "continue", "aider", "vscode",
                  "gemini", "claude", "openclaw", "antigravity", "deepseek",
                  "base44", "web", "terminal", "jetbrains", "qwen", "kiro",
-                 "codex", "crush", "amazonq", "droid"]
+                 "codex", "crush", "amazonq", "droid", "browser"]
 ALL_AI_APPS = ["opencode", "cursor"] + EXTRA_AI_APPS
 
 # Agent apps that take an MCP server entry: app id -> (label, config path).
@@ -2563,6 +2563,8 @@ def app_installed(app):
         return os.path.isdir(os.path.join(HOME, ".aws", "amazonq")) or bool(shutil.which("q"))
     if app == "droid":
         return os.path.isdir(os.path.join(HOME, ".factory")) or bool(shutil.which("droid"))
+    if app == "browser":
+        return bool(find_browsers())
     if app in ("deepseek", "base44", "web", "terminal", "jetbrains"):
         return False
     return False
@@ -2763,6 +2765,203 @@ def configure_vscode(backend, model, ctx, out_tokens, args):
     info("Cline now points at Ollama (%s)." % chosen)
 
 
+BROWSERS = {
+    "google-chrome": "Google Chrome", "chromium": "Chromium",
+    "chromium-browser": "Chromium", "brave-browser": "Brave",
+    "microsoft-edge": "Microsoft Edge", "vivaldi": "Vivaldi",
+    "opera": "Opera",
+}
+
+EXTENSION_FILES = {
+    "manifest.json": r'''{
+  "manifest_version": 3,
+  "name": "Local AI (Ollama)",
+  "version": "1.0.0",
+  "description": "Chat with your local Ollama model and use the page you are on.",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "host_permissions": ["http://127.0.0.1:11434/*"],
+  "action": {"default_popup": "popup.html", "default_title": "Local AI (Ollama)"}
+}
+''',
+    "popup.html": r'''<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { width: 360px; margin: 0; padding: 12px; background: #0b0f14; color: #dbe7f3;
+           font: 13px/1.4 system-ui, sans-serif; }
+    h1 { font-size: 14px; margin: 0 0 8px; color: #4fd1e8; }
+    select, textarea, button { width: 100%; box-sizing: border-box; margin-bottom: 8px;
+      background: #131a24; color: #dbe7f3; border: 1px solid #243244; border-radius: 6px;
+      padding: 6px; font: inherit; }
+    textarea { height: 70px; resize: vertical; }
+    button { background: #1d3a4a; border-color: #2b6f86; cursor: pointer; }
+    button:hover { background: #245066; }
+    label { display: block; margin-bottom: 8px; color: #9fb2c8; }
+    pre { white-space: pre-wrap; background: #131a24; border: 1px solid #243244;
+          border-radius: 6px; padding: 8px; max-height: 180px; overflow: auto; }
+  </style>
+</head>
+<body>
+  <h1>Local AI (Ollama)</h1>
+  <select id="model"></select>
+  <label><input type="checkbox" id="includePage"> Include the current page</label>
+  <textarea id="prompt" placeholder="Ask your local model ..."></textarea>
+  <button id="ask">Ask</button>
+  <pre id="output"></pre>
+  <script src="popup.js"></script>
+</body>
+</html>
+''',
+    "popup.js": r'''const OLLAMA = "http://127.0.0.1:11434";
+const modelSel = document.getElementById("model");
+const prompt = document.getElementById("prompt");
+const output = document.getElementById("output");
+const includePage = document.getElementById("includePage");
+
+async function loadModels() {
+  try {
+    const res = await fetch(OLLAMA + "/api/tags");
+    const data = await res.json();
+    modelSel.innerHTML = "";
+    for (const m of data.models || []) {
+      const opt = document.createElement("option");
+      opt.value = m.name;
+      opt.textContent = m.name;
+      modelSel.appendChild(opt);
+    }
+    if (!modelSel.children.length) {
+      modelSel.innerHTML = "<option>no models - run: ollama pull qwen2.5:1.5b</option>";
+    }
+  } catch (e) {
+    modelSel.innerHTML = "<option>Ollama is not running</option>";
+  }
+}
+
+async function pageText() {
+  if (!includePage.checked) return "";
+  const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
+  if (!tab) return "";
+  const [{ result }] = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: () => (document.body ? document.body.innerText.slice(0, 6000) : ""),
+  });
+  return result || "";
+}
+
+async function ask() {
+  output.textContent = "...";
+  const extra = await pageText();
+  const content = (extra ? "Page content:\n" + extra + "\n\n" : "") + prompt.value;
+  try {
+    const res = await fetch(OLLAMA + "/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: modelSel.value,
+        stream: false,
+        messages: [
+          { role: "system", content: "You are a helpful browser assistant. Keep answers short." },
+          { role: "user", content },
+        ],
+      }),
+    });
+    const data = await res.json();
+    output.textContent = (data.message && data.message.content) || JSON.stringify(data);
+  } catch (e) {
+    output.textContent = "Error: " + e.message + "\nIs Ollama running?";
+  }
+}
+
+document.getElementById("ask").addEventListener("click", ask);
+loadModels();
+''',
+}
+
+
+def browser_extension_dir():
+    return os.path.join(HOME, ".config", "opencode-local-setup", "browser-extension")
+
+
+def find_browsers():
+    found = []
+    for name in BROWSERS:
+        path = shutil.which(name)
+        if path:
+            found.append((name, BROWSERS[name], path))
+    if IS_WINDOWS:
+        roots = [os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"),
+                 os.environ.get("LOCALAPPDATA")]
+        guesses = [("Google\\Chrome\\Application\\chrome.exe", "Google Chrome"),
+                   ("Microsoft\\Edge\\Application\\msedge.exe", "Microsoft Edge"),
+                   ("BraveSoftware\\Brave-Browser\\Application\\brave.exe", "Brave")]
+        for rel, label in guesses:
+            for root in roots:
+                if not root:
+                    continue
+                path = os.path.join(root, rel)
+                if os.path.exists(path):
+                    found.append((os.path.basename(path), label, path))
+    elif IS_MAC:
+        for rel, label in (("Google Chrome.app", "Google Chrome"),
+                           ("Microsoft Edge.app", "Microsoft Edge"),
+                           ("Brave Browser.app", "Brave"),
+                           ("Chromium.app", "Chromium")):
+            path = os.path.join("/Applications", rel)
+            if os.path.isdir(path):
+                found.append((rel.split(".")[0].lower().replace(" ", "-"), label, path))
+    seen = set()
+    unique = []
+    for name, label, path in found:
+        if label not in seen:
+            seen.add(label)
+            unique.append((name, label, path))
+    return unique
+
+
+def configure_browser(args):
+    step(7, "Configuring browser AI (Ollama extension)")
+    ext_dir = browser_extension_dir()
+    if args.dry_run:
+        warn("Dry-run: would write the extension to %s and browser launchers" % ext_dir)
+        return
+    os.makedirs(ext_dir, exist_ok=True)
+    for name, body in EXTENSION_FILES.items():
+        with open(os.path.join(ext_dir, name), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(body)
+    ok("Wrote browser extension -> %s" % ext_dir)
+    browsers = find_browsers()
+    if not browsers:
+        warn("No Chromium-based browser found.")
+        info("Install Chrome, Chromium, Edge, Brave or Vivaldi, then re-run.")
+        return
+    launchers = []
+    for name, label, path in browsers:
+        if IS_WINDOWS:
+            launcher = os.path.join(os.path.dirname(install_target_path()),
+                                    "%s-local-ai.cmd" % name)
+            body = '@echo off\r\nstart "" "%s" --load-extension="%s" %%*\r\n' % (
+                path, ext_dir)
+        elif IS_MAC:
+            launcher = os.path.join(HOME, ".local", "bin", "%s-local-ai" % name)
+            body = ('#!/bin/sh\nopen -a "%s" --args --load-extension="%s" "$@"\n'
+                    % (label, ext_dir))
+        else:
+            launcher = os.path.join(HOME, ".local", "bin", "%s-local-ai" % name)
+            body = ('#!/bin/sh\nexec "%s" --load-extension="%s" "$@"\n'
+                    % (path, ext_dir))
+        os.makedirs(os.path.dirname(launcher), exist_ok=True)
+        with open(launcher, "w", encoding="utf-8", newline="") as fh:
+            fh.write(body)
+        if not IS_WINDOWS:
+            os.chmod(launcher, 0o755)
+        launchers.append(launcher)
+        ok("Created launcher for %s -> %s" % (label, launcher))
+    info("Start the browser with that launcher to enable the extension.")
+    info("Already-open browsers must be restarted (the flag only applies at launch).")
+    info("Prefer a ready-made extension? Page Assist: https://github.com/n4ze3m/page-assist")
+
+
 def configure_codex(args):
     step(7, "Configuring Codex CLI (MCP tools)")
     path = codex_config_file()
@@ -2793,6 +2992,24 @@ def configure_crush(args):
     servers["local-run"] = {"type": "stdio", "command": entry["command"],
                             "args": entry.get("args") or []}
     _write_config_json(path, data, args, "Crush")
+
+
+def cleanup_browser():
+    """Remove the generated browser extension and its launchers."""
+    removed = []
+    ext = browser_extension_dir()
+    if os.path.isdir(ext):
+        shutil.rmtree(ext, ignore_errors=True)
+        removed.append(ext)
+    bin_dir = os.path.dirname(install_target_path())
+    for pattern in ("*-local-ai", "*-local-ai.cmd"):
+        for path in glob.glob(os.path.join(bin_dir, pattern)):
+            try:
+                os.remove(path)
+                removed.append(path)
+            except OSError:
+                pass
+    return removed
 
 
 def _cleanup_codex(path):
@@ -3210,6 +3427,20 @@ def current_program_path():
     return os.path.abspath(__file__)
 
 
+def auto_update_allowed():
+    """Never overwrite a development checkout (or an explicitly pinned copy)."""
+    if os.environ.get("OPENCODE_LOCAL_SETUP_NO_UPDATE"):
+        return False
+    path = os.path.dirname(os.path.abspath(current_program_path()))
+    while True:
+        if os.path.isdir(os.path.join(path, ".git")):
+            return False
+        parent = os.path.dirname(path)
+        if parent == path:
+            return True
+        path = parent
+
+
 def do_install(args):
     src = current_program_path()
     dst = install_target_path()
@@ -3323,6 +3554,8 @@ def do_uninstall(args):
     if os.path.exists(cursor_mcp_file()):
         actions.append(("cursor-mcp", cursor_mcp_file(), None))
 
+    if os.path.isdir(browser_extension_dir()):
+        actions.append(("browser", browser_extension_dir(), None))
     extra_paths = [p for p in (
         [zed_settings_file(), continue_config_file(), aider_config_file(),
          vscode_settings_file(), codex_config_file(), crush_config_file()]
@@ -3374,6 +3607,10 @@ def do_uninstall(args):
                 continue
             if kind == "extra-apps":
                 cleanup_extra_apps(args)
+                continue
+            if kind == "browser":
+                for path in cleanup_browser():
+                    ok("Removed %s" % path)
                 continue
             if os.path.isdir(path):
                 shutil.rmtree(path, ignore_errors=True)
@@ -3750,8 +3987,9 @@ def main():
     if args.update:
         banner()
         return do_update(args)
-    if not any((args.dry_run, args.update, args.check_update, args.install,
-                args.uninstall, args.menu, args.doctor, args.choose_apps)):
+    if auto_update_allowed() and not any(
+            (args.dry_run, args.update, args.check_update, args.install,
+             args.uninstall, args.menu, args.doctor, args.choose_apps)):
         try:
             rel = latest_release(timeout=5)
             if version_tuple(rel.get("tag_name")) > version_tuple(VERSION):
@@ -3942,6 +4180,8 @@ def main():
             configure_web_ai(target, backend, model, ctx, out_tokens, args)
         elif target == "terminal":
             configure_terminal(backend, model, ctx, out_tokens, args)
+        elif target == "browser":
+            configure_browser(args)
         elif target == "codex":
             configure_codex(args)
         elif target == "crush":
