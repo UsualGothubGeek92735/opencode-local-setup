@@ -60,7 +60,8 @@ Options
   --choose-apps    choose which AI apps to use (installs missing ones)
   --doctor         check and repair the local setup, then exit
   --quick          finish fast: skip the self-test and Ollama service tuning
-  --menu           choose interactively: set up, update, or delete/restore
+  --menu           choose interactively: set up, update, install, delete, fix
+  --resume         continue an interrupted setup where it stopped
   --install        copy this script/binary to a stable PATH location
   --uninstall      remove the script and undo the generated OpenCode/Cursor setup
   --update         download and install the newest GitHub release of this script
@@ -3481,16 +3482,51 @@ def _oldest_backup(path):
 
 def interactive_menu():
     step(0, "Menu")
+    resumable = load_resume() is not None
     print("   1) Set up / configure AI now")
     print("   2) Update this program to the newest release")
-    print("   3) Delete this program and restore the previous AI setup")
-    print("   4) Fix a broken setup (doctor)")
+    print("   3) Install this program to a stable location")
+    print("   4) Delete this program and restore the previous AI setup")
+    print("   5) Fix a broken setup (doctor)")
+    if resumable:
+        print("   6) Resume the interrupted setup")
     print("   0) Quit")
     try:
-        choice = input("Choose [1/2/3/4/0] (default 1): ").strip().lower()
+        choice = input("Choose [1-5%s/0] (default 1): "
+                       % ("/6" if resumable else "")).strip().lower()
     except EOFError:
         choice = ""
     return choice
+
+
+def resume_file():
+    return os.path.join(HOME, ".config", "opencode-local-setup", "resume.json")
+
+
+def load_resume():
+    try:
+        data = json.loads(read_file(resume_file()))
+        return data if isinstance(data, dict) else None
+    except ValueError:
+        return None
+
+
+def save_resume(data):
+    try:
+        os.makedirs(os.path.dirname(resume_file()), exist_ok=True)
+        data["when"] = time.strftime("%Y-%m-%d %H:%M")
+        with open(resume_file(), "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+    except OSError:
+        pass
+
+
+def clear_resume():
+    try:
+        os.remove(resume_file())
+    except OSError:
+        pass
 
 
 def _remove_cursor_mcp(entry_name="local-run"):
@@ -3553,6 +3589,8 @@ def do_uninstall(args):
         actions.append(("delete", termprofile, None))
     if os.path.exists(cursor_mcp_file()):
         actions.append(("cursor-mcp", cursor_mcp_file(), None))
+    if os.path.exists(resume_file()):
+        actions.append(("delete", resume_file(), None))
 
     if os.path.isdir(browser_extension_dir()):
         actions.append(("browser", browser_extension_dir(), None))
@@ -4015,6 +4053,8 @@ def parse_args():
     # Set by the companion app; not part of the public CLI surface.
     modes.add_argument("--slow-mode", action="store_true", help=argparse.SUPPRESS)
     modes.add_argument("--tiny-mode", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--resume", action="store_true",
+                   help="continue an interrupted setup where it stopped")
     p.add_argument("--menu", "--interactive", action="store_true", dest="menu",
                    help="choose interactively: set up, update, or delete/restore")
     p.add_argument("--choose-apps", action="store_true",
@@ -4089,6 +4129,22 @@ def main():
     if getattr(args, "beefy_mode", False) and not args.tiny_mode:
         args.slow_mode = True
 
+    resume = None
+    completed = set()
+    if getattr(args, "resume", False):
+        resume = load_resume()
+        if resume:
+            info("Resuming the interrupted setup from %s" % resume.get("when", "earlier"))
+            args.backend = resume.get("backend") or args.backend
+            args.model = resume.get("model") or args.model
+            args.context = resume.get("context") or args.context
+            args.output = resume.get("output") or args.output
+            args.target = resume.get("target") or args.target
+            args.no_test = True
+            completed = set(resume.get("completed") or [])
+        else:
+            warn("No interrupted setup found - starting fresh.")
+
     if args.choose_apps:
         banner()
         choose_apps_interactive(args)
@@ -4097,10 +4153,14 @@ def main():
         choice = interactive_menu()
         if choice in ("2", "update", "u"):
             return do_update(args)
-        if choice in ("3", "delete", "uninstall", "d"):
+        if choice in ("3", "install", "i"):
+            return do_install(args)
+        if choice in ("4", "delete", "uninstall", "d"):
             return do_uninstall(args)
-        if choice in ("4", "fix", "doctor"):
+        if choice in ("5", "fix", "doctor"):
             return doctor(args)
+        if choice in ("6", "resume", "r"):
+            args.resume = True
         if choice in ("0", "q", "quit", "exit"):
             return 0
         # "1" (or empty / unknown) continues with the normal setup below.
@@ -4234,6 +4294,15 @@ def main():
             report_tool_test(res)
 
     targets = resolve_targets(args, installed_apps)
+    journal = dict(resume or {})
+    journal.update({
+        "backend": backend["id"], "model": model,
+        "context": ctx, "output": out_tokens,
+        "target": ",".join(targets),
+        "completed": sorted(completed),
+    })
+    if not args.dry_run:
+        save_resume(journal)
     writers = {
         "opencode": configure_opencode,
         "cursor": configure_cursor,
@@ -4243,6 +4312,9 @@ def main():
         "vscode": configure_vscode,
     }
     for target in targets:
+        if target in completed:
+            info("Already configured: %s - skipping." % target)
+            continue
         if target.startswith("custom:"):
             configure_mcp_app("Custom app", target.split(":", 1)[1], args)
         elif target in MCP_APP_PATHS:
@@ -4276,6 +4348,10 @@ def main():
             info("MCP: add a stdio server running: %s --mcp-server" % current_program_path())
         elif target in writers:
             writers[target](backend, model, ctx, out_tokens, args)
+        completed.add(target)
+        journal["completed"] = sorted(completed)
+        if not args.dry_run:
+            save_resume(journal)
 
     if any(t == "cursor" or t in MCP_APP_PATHS for t in targets):
         verify_mcp_tools(args)
@@ -4289,8 +4365,14 @@ def main():
             info("Pruning is only supported for Ollama; skipping.")
 
     summary(backend, model, ctx, out_tokens, hw, service, targets)
+    if not args.dry_run:
+        clear_resume()
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nInterrupted - run the script again to resume.", file=sys.stderr)
+        sys.exit(130)

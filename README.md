@@ -218,7 +218,8 @@ this machine's CPU/GPU.
 | `--context N` | Override context length |
 | `--output N` | Override maximum output tokens |
 | `--target T` | `auto` (default), `all`, or a comma list of apps (see below) |
-| `--menu` | Choose interactively: set up, update, or delete/restore |
+| `--menu` | Choose interactively: set up, update, install, delete, fix |
+| `--resume` | Continue an interrupted setup where it stopped |
 | `--choose-apps` | Pick which AI apps to use; install missing ones |
 | `--doctor` | Check and repair Ollama/configs/partial files, then exit |
 | `--quick` | Finish fast: skip the self-test and Ollama service tuning |
