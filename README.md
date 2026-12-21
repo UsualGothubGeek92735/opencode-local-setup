@@ -3,18 +3,23 @@
 <img src="assets/icon.png" alt="opencode-local-setup icon" width="96" align="right">
 
 One-shot setup that makes [OpenCode](https://opencode.ai) - and
-[Cursor](https://cursor.com)'s agent - use **local Ollama models**. It detects
-your hardware, installs and tunes Ollama, picks a model that fits, writes valid
+[Cursor](https://cursor.com)'s agent - use **local AI models** (Ollama by
+default, LM Studio or any other local runtime). It detects your hardware,
+installs and tunes Ollama, picks a model that fits, writes valid
 OpenCode/Cursor configuration, and proves the model can run a real shell command.
 
-- **Local Ollama only** - no cloud providers and no API keys are ever read or
+- **Local only** - no cloud providers and no API keys are ever read or
   written. Everything runs on your machine.
-- **Cursor** is pointed at the same local Ollama model and gets an MCP server
-  with `run`, `read_file`, `write_file`, `edit_file` and `list_dir`, so the local
-  model can do real work on your computer.
-- **Windows 11** (and 10), Linux and macOS are supported. `--update` (or
-  `script.update`) installs the newest GitHub release, `--uninstall` puts
-  everything back, and Linux users can install the `.deb` with `sudo apt install`.
+- **Ollama gets real computer access** - the generated OpenCode agent and the
+  MCP server for other apps expose `run`, `read_file`, `write_file`, `edit_file`
+  and `list_dir`, so the local model can actually execute commands.
+- **Cursor** is pointed at the same local model and gets the same MCP tools.
+- **Windows 11** (and 10), Linux, macOS and **ChromeOS** (the Linux container on
+  Chromebooks) are supported. `--update` (or `script.update`) installs the newest
+  GitHub release, `--uninstall` puts everything back, and Linux users can install
+  the `.deb` with `sudo apt install`.
+- **`--menu`** can also install **LM Studio**, a lighter local runtime, and the
+  setup can configure **Skydive** (its CLI plus this machine's tools).
 
 > **Heads-up:** this runs a local AI model on your computer. CPU/GPU usage can
 > spike, the machine may get hot, and your fans may get loud - that is normal.
@@ -119,6 +124,26 @@ Windows 11 is fully supported (Windows 10 too). The script:
 - detects Windows 11 by build number (>= 22000) and warns on unsupported versions
   or on Windows on ARM, where Ollama support varies.
 
+### Chromebook / ChromeOS
+
+Chromebooks run Linux apps in a container ("Crostini"), so everything happens
+inside that Linux environment:
+
+1. Enable **Settings -> About ChromeOS -> Developers -> Linux development environment**.
+2. Open the **Linux** terminal and run the script (the arm64 binary on ARM
+   Chromebooks, x86_64 on Intel ones, or the `.py` file directly).
+3. The script detects ChromeOS, reports it in the hardware table, and skips GPU
+   acceleration because the container has no GPU compute access.
+4. If the official Ollama installer cannot create a service, the script falls
+   back to a user-space install in `~/.local` and keeps Ollama running from your
+   shell profile - no systemd required.
+
+Disk space in the Linux container is limited (10 GB by default). Enlarge it in
+ChromeOS settings before pulling large models; the script warns when free space
+is low. ChromeOS Chrome cannot load the generated browser extension - use
+[Page Assist](https://github.com/n4ze3m/page-assist) from the Chrome Web Store
+on ChromeOS instead.
+
 ### Debian / Ubuntu package
 
 Build or download `opencode-local-setup_<version>_all.deb`, then:
@@ -165,7 +190,7 @@ version.) Remove it with `sudo apt remove opencode-local-setup`.
 # Configure Cursor too (uses the same local Ollama model)
 ./opencode-local-setup --target both
 
-# Interactive menu: set up, update, or delete/restore
+# Interactive menu: set up, update, install LM Studio, delete/restore, repair
 ./opencode-local-setup --menu
 
 # Update to the newest GitHub release (or run: script.update)
@@ -186,14 +211,23 @@ latest GitHub release for you.
 
 ## Supported backends
 
-This build uses **local Ollama only**:
+This build uses **local runtimes only**:
 
 | ID | Runtime |
 | --- | --- |
 | `ollama` | Ollama (installed, tuned and used automatically) |
+| `lmstudio` | LM Studio (install from `--menu`; OpenAI-compatible server on port 1234) |
+| `llamacpp` | llama.cpp (`llama-server`) |
+| `localai` | LocalAI |
+| `jan` | Jan |
+| `vllm` | vLLM |
+| `koboldcpp` | KoboldCpp |
+| `textgen` | Text Generation WebUI (oobabooga) |
 
 No cloud providers are configured and no API keys are read or written.
-`--list-backends` shows what is available on your machine.
+`--list-backends` shows what is available on your machine. If several runtimes
+are installed, the script prefers a server that is already answering, then
+Ollama, then the others.
 
 ## How model selection works
 
@@ -209,12 +243,12 @@ this machine's CPU/GPU.
 
 | Option | Meaning |
 | --- | --- |
-| `--backend NAME` | Force a backend (only `ollama` in this build) |
+| `--backend NAME` | Force a local backend (`ollama`, `lmstudio`, `llamacpp`, ...) |
 | `--list-backends` | List what is available on this machine, then exit |
 | `--local-only` | Accepted for compatibility (always on) |
-| `--model TAG` | Override the automatically picked Ollama model |
-| `--base-url URL` | Ignored (local Ollama only) |
-| `--api-key-env VAR` | Ignored (local Ollama only) |
+| `--model TAG` | Override the automatically picked model |
+| `--base-url URL` | Ignored (local runtimes only) |
+| `--api-key-env VAR` | Ignored (local runtimes only) |
 | `--context N` | Override context length |
 | `--output N` | Override maximum output tokens |
 | `--target T` | `auto` (default), `all`, or a comma list of apps (see below) |
@@ -237,24 +271,25 @@ this machine's CPU/GPU.
 ## What it writes
 
 - OpenCode config at `~/.config/opencode/opencode.jsonc` (backed up before changes).
-- A `run` plugin at `~/.config/opencode/plugin/local-run.js` that gives small
-  local models a reliable shell-command tool.
+- A `run` plugin for OpenCode 1.x at `~/.config/opencode/plugin/local-run.js`
+  and for OpenCode 2.x at `~/.config/opencode/plugins/local-run/index.js`, giving
+  small local models a reliable shell-command tool outside Code Mode.
 - When Cursor is installed (or with `--target cursor`/`both`): `~/.cursor/mcp.json`
   registers the `local-run` MCP server, and `~/.cursor/opencode-local-setup.md`
-  records the Ollama base URL, key and model to enable in Cursor's Models settings.
+  records the local base URL, key and model to enable in Cursor's Models settings.
 - Ollama tuning for low-memory CPUs: context size, quantized KV cache, one slot.
 - No API keys are read or written anywhere.
 
 ## Cursor
 
-Cursor is pointed at your local Ollama model - never a Cursor-hosted or cloud
-model:
+Cursor is pointed at your local model (Ollama by default) - never a
+Cursor-hosted or cloud model:
 
 1. The script registers a `local-run` MCP server in `~/.cursor/mcp.json`.
 2. It writes `~/.cursor/opencode-local-setup.md` with the exact values.
 3. In Cursor: **Settings -> Models**, enable the OpenAI-compatible override and
-   enter Base URL `http://127.0.0.1:11434/v1`, API key `ollama`, and the model
-   name this script picked.
+   enter the Base URL, API key and model name this script picked (Ollama uses
+   `http://127.0.0.1:11434/v1` with key `ollama`).
 4. **Settings -> Tools & MCP**, enable `local-run`, then restart Cursor.
 
 The local model can now call `run` (shell), `read_file`, `write_file`,
@@ -271,7 +306,7 @@ newer agents/models (Grok Build, Composer, and future releases).
 ## Other AI apps
 
 `--target` accepts `all` or a comma list of apps. Every app is pointed at the
-same local Ollama model - no cloud keys are involved:
+same local model (Ollama by default) - no cloud keys are involved:
 
 | App id | What is written |
 | --- | --- |
@@ -290,10 +325,21 @@ same local Ollama model - no cloud keys are involved:
 | `base44` | Web AI profile (`~/.config/opencode-local-setup/web-ai.json`) |
 | `web` | Web AI profile for Open WebUI, LibreChat, LobeChat, Chatbox, ... |
 | `terminal` | `~/.config/opencode-local-setup/terminal-ai.sh` (`.ps1` on Windows) |
+| `skydive` | Skydive CLI check + instructions for `skydive import` and `--share-machine` |
+| `codex` | `~/.codex/config.toml` (`local-run` MCP tools) |
+| `crush` | `~/.config/crush/crush.json` (`local-run` MCP tools) |
+| `browser` | A Chromium extension + launchers that talk to local Ollama |
 
 Claude Code and Gemini CLI keep their own hosted model, but get the local
 `local-run` MCP tools; no cloud API keys are written by this script. MCP entries
 are merged into the app's existing config, so app updates do not lose settings.
+
+**Skydive** agents run in Skydive's cloud sandbox, so they use Skydive's own
+models - local Ollama cannot be plugged in as their model. The script checks the
+`skydive` CLI and explains how to bring this machine along: `skydive portal open`
+registers it and `skydive chat --share-machine` (or `ctrl+t` in a chat) grants
+the agent access to your computer (repo, localhost, tools). `skydive import` can
+optionally copy commands, memory and MCP servers over from local coding agents.
 
 Examples:
 
@@ -309,7 +355,8 @@ Examples:
   `script.update` command) downloads the matching release asset, verifies its
   SHA-256 when one is published, backs up the old copy, and installs the new one.
   A copy managed by apt is left alone (use `sudo apt update && sudo apt upgrade`).
-- `--menu` lets you pick set up / update / delete interactively.
+- `--menu` lets you pick set up / update / install / **install LM Studio** /
+  delete / repair interactively.
 - `--uninstall` removes the installed copy and the `script.update` helper,
   restores the oldest backed-up OpenCode config (the state before this tool ever
   touched it), removes the generated plugin and Cursor MCP entry, and tells you if
@@ -361,6 +408,26 @@ provide the same macOS/Windows runner labels as GitHub-hosted runners.
 See [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
 ## Updates
+
+### 2026-12-20 (ChromeOS, Skydive, LM Studio menu, real tool access)
+
+- **Chromebook support.** The script detects ChromeOS/Crostini, reports it in
+  the hardware table, skips GPU acceleration that the container cannot use, and
+  warns about the small default disk. Ollama can now install into `~/.local`
+  without sudo or systemd, tuning is applied through an env file + wrapper, and
+  a shell-profile block keeps it running.
+- **Ollama can actually act.** The `run` plugin is now also written to
+  OpenCode 2.x's `plugins/local-run/index.js` location and exposes its tool
+  outside Code Mode, so small local models call it directly (verified end to
+  end: the model ran `pwd` and read the output). The config also enables the
+  2.x `shell` tool and writes explicit `permissions` rules (`shell`, `edit`) on
+  top of the V1 `bash` permissions.
+- **Skydive support.** `skydive` is an app target: the script checks the CLI,
+  can install it, and explains how to import local MCP servers and share this
+  machine with the cloud agent.
+- **LM Studio in the menu.** `--menu` option 6 installs LM Studio (winget on
+  Windows, Homebrew on macOS, the official installer on Linux/ChromeOS), and
+  every local runtime is selectable through `--backend` again.
 
 ### 2026-12-11 (modes, companion app, icons)
 

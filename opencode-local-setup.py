@@ -21,8 +21,9 @@ What it does
      for the Cursor agent and write a model-settings reference for new models
   9. Optionally clean safe caches and prune models that do not fit
 
-Works on Windows 11 (and 10), Linux and macOS. `--check-update` / `--update`
-keep an installed copy current using GitHub Releases.
+Works on Windows 11 (and 10), Linux, macOS and ChromeOS (the Linux container /
+Crostini on Chromebooks). `--check-update` / `--update` keep an installed copy
+current using GitHub Releases.
 
 Local backends cost nothing and stay private; cloud backends are fast but use
 API tokens. Automatic selection prefers a working local runtime, then a cloud
@@ -43,7 +44,7 @@ Usage
   python3 opencode-local-setup.py script.update          # same, easy to remember
   python3 opencode-local-setup.py --install
   python3 opencode-local-setup.py --uninstall --yes      # undo everything
-  python3 opencode-local-setup.py --menu                 # choose: setup/update/delete
+  python3 opencode-local-setup.py --menu                 # choose: setup/update/delete/install LM Studio
   python3 opencode-local-setup.py --clean --prune --yes
 
 Options
@@ -60,7 +61,7 @@ Options
   --choose-apps    choose which AI apps to use (installs missing ones)
   --doctor         check and repair the local setup, then exit
   --quick          finish fast: skip the self-test and Ollama service tuning
-  --menu           choose interactively: set up, update, install, delete, fix
+  --menu           choose interactively: set up, update, install, delete, fix, LM Studio
   --resume         continue an interrupted setup where it stopped
   --install        copy this script/binary to a stable PATH location
   --uninstall      remove the script and undo the generated OpenCode/Cursor setup
@@ -98,7 +99,7 @@ CONFIG_FILE = os.path.join(CONFIG_DIR, "opencode.jsonc")
 PLUGIN_FILE = os.path.join(CONFIG_DIR, "plugin", "local-run.js")
 OLLAMA_URL = "http://127.0.0.1:11434"
 
-VERSION = "0.2.26"
+VERSION = "0.2.32"
 REPO = "UsualGothubGeek92735/opencode-local-setup"
 RELEASES_API = "https://api.github.com/repos/%s/releases/latest" % REPO
 RELEASES_PAGE = "https://github.com/%s/releases/latest" % REPO
@@ -257,7 +258,7 @@ def step(num, title):
 
 def banner():
     print(col("+==================================================================+", "cyan"))
-    print(col("|  OpenCode  ->  local Ollama models only                          |", "cyan"))
+    print(col("|  OpenCode  ->  local AI models only                              |", "cyan"))
     print(col("|  detect / install / pick model / tune / configure / prove it acts |", "cyan"))
     print(col("+==================================================================+", "cyan"))
 
@@ -327,6 +328,36 @@ def dir_size(path):
             except OSError:
                 pass
     return total
+
+
+_CHROMEOS = None
+
+
+def chromeos_info():
+    """Detect ChromeOS and the Crostini Linux container used on Chromebooks."""
+    global _CHROMEOS
+    if _CHROMEOS is not None:
+        return _CHROMEOS
+    out = {"chromeos": False, "crostini": False, "version": "", "board": ""}
+    if not (IS_WINDOWS or IS_MAC):
+        markers = ("/mnt/chromeos", "/opt/google/cros-containers",
+                   "/run/cros-container-guest-tools")
+        crostini = (any(os.path.exists(p) for p in markers)
+                    or bool(os.environ.get("CROS_USER_ID_HASH")))
+        release = read_file("/etc/lsb-release")
+        host = read_file("/mnt/chromeos/etc/lsb-release")
+        text = host if "CHROMEOS" in host else release
+        if crostini or "CHROMEOS_RELEASE_VERSION" in text:
+            out["chromeos"] = True
+            out["crostini"] = crostini
+            for line in text.splitlines():
+                key, _, val = line.partition("=")
+                if key == "CHROMEOS_RELEASE_VERSION":
+                    out["version"] = val.strip()
+                elif key == "CHROMEOS_RELEASE_BOARD":
+                    out["board"] = val.strip()
+    _CHROMEOS = out
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -435,6 +466,15 @@ def detect_gpu():
         gpu["vendor"] = "amd"
     elif "intel" in low:
         gpu["vendor"] = "intel"
+
+    # ChromeOS: the Linux container has no GPU compute access (virgl is display
+    # only), so never promise acceleration there.
+    if chromeos_info()["chromeos"]:
+        gpu["accel"] = "none (ChromeOS container)"
+        gpu["usable"] = False
+        gpu["note"] = ("ChromeOS Linux container: no GPU compute; Ollama runs on "
+                       "the CPU")
+        return gpu
 
     # NVIDIA: a real driver answers nvidia-smi and gives VRAM
     if shutil.which("nvidia-smi"):
@@ -600,6 +640,7 @@ def print_hardware(hw):
         ("GPU", "%s [%s]" % (gpu["name"], gpu["accel"])),
     ]
     win = windows_info() if IS_WINDOWS else None
+    cros = chromeos_info()
     if win:
         label = "%s %s" % (win["name"], ("(%s)" % win["version"]) if win["version"] else "")
         label = label.strip()
@@ -607,6 +648,13 @@ def print_hardware(hw):
             label += " build " + win["build"]
         if win.get("arch"):
             label += " " + win["arch"]
+        rows.insert(0, ("OS", label))
+    elif cros["chromeos"]:
+        label = "ChromeOS Linux container" if cros["crostini"] else "ChromeOS"
+        if cros["version"]:
+            label += " (ChromeOS %s)" % cros["version"]
+        if cros["board"]:
+            label += " [%s]" % cros["board"]
         rows.insert(0, ("OS", label))
     if gpu["vram_mib"]:
         rows.append(("VRAM", "%d MiB" % gpu["vram_mib"]))
@@ -618,7 +666,13 @@ def print_hardware(hw):
     if win and not win.get("supported"):
         warn("This Windows version is older than Windows 10; some steps may fail.")
     if win and win.get("arch", "").lower() in ("arm64", "aarch64"):
-        info("Windows on ARM detected: Ollama support varies; a cloud backend may be faster.")
+        info("Windows on ARM detected: Ollama support varies; a small model works best.")
+    if cros["chromeos"]:
+        info("ChromeOS detected: everything runs inside the Linux container (Crostini).")
+        info("There is no GPU compute in the container, so local models use the CPU.")
+        if hw["disk_free"] < 8 * 1024 ** 3:
+            warn("Only %s free in the ChromeOS Linux container." % human_bytes(hw["disk_free"]))
+            info("Enlarge it: Settings -> About ChromeOS -> Developers -> Linux -> Disk size.")
 
 
 # ---------------------------------------------------------------------------
@@ -820,9 +874,9 @@ LOCAL_BACKENDS = {
         "url": "http://127.0.0.1:1234",
         "npm": "@ai-sdk/openai-compatible",
         "api_key": "none",
-        "detect_bins": ["lms"],
-        "install": "Install LM Studio (https://lmstudio.ai), then load a model",
-        "start": "Open LM Studio -> Developer -> Start Server  (or: lms server start)",
+        "detect_bins": ["lms", "llmster"],
+        "install": "Run `--menu` -> Install LM Studio (or https://lmstudio.ai)",
+        "start": "Open LM Studio -> Developer -> Start Server  (or: lms server start / start the llmster daemon)",
         "start_cmds": ["lms server start"],
     },
     "vllm": {
@@ -931,21 +985,20 @@ BACKEND_ALIASES = {
 LOCAL_ORDER = ["ollama", "lmstudio", "llamacpp", "localai", "jan",
                "vllm", "koboldcpp", "textgen"]
 
-# This tool is for local Ollama models only: no cloud providers and no API
-# keys are ever read or written. Set to False to re-enable the other backends.
-OLLAMA_ONLY = True
+# This tool stays local: no cloud providers and no API keys are ever read or
+# written. Every local runtime (Ollama, LM Studio, llama.cpp, ...) is allowed.
+# Set to False to re-enable the cloud backends too.
+LOCAL_ONLY = True
 
 
 def all_backends():
     out = {}
-    if OLLAMA_ONLY:
-        cfg = dict(LOCAL_BACKENDS["ollama"])
-        cfg.update(id="ollama", kind="local")
-        return {"ollama": cfg}
     for bid, cfg in LOCAL_BACKENDS.items():
         d = dict(cfg)
         d.update(id=bid, kind="local")
         out[bid] = d
+    if LOCAL_ONLY:
+        return out
     for bid, cfg in CLOUD_BACKENDS.items():
         d = dict(cfg)
         d.update(id=bid, kind="cloud", url=None,
@@ -1173,10 +1226,10 @@ def list_backends():
             status = col("key set", "green") if backend_detected(b) else col("no key", "dim")
             print("   %-11s %-36s [%s]  env=%s" % (bid, b["label"], status, b.get("env")))
     print("\nUse: --backend NAME   (default: local Ollama)")
-    if not OLLAMA_ONLY:
+    if not LOCAL_ONLY:
         print("Any other AI: --backend custom with OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL")
     else:
-        print("This build uses local Ollama models only - no cloud providers or API keys.")
+        print("This build uses local models only - no cloud providers or API keys.")
 
 
 def print_generic_fitness(hw, backend):
@@ -1197,7 +1250,7 @@ def print_generic_fitness(hw, backend):
         col("->", "bold"), col(verdict, color)))
     if verdict in ("NOT RECOMMENDED", "SLOW"):
         warn("This CPU/GPU is weak for local LLMs - expect slow replies.")
-        warn("For fast responses use a smaller model, a GPU, or --backend <cloud>.")
+        warn("For fast responses use a smaller model or a machine with a GPU.")
     return verdict
 
 
@@ -1323,6 +1376,69 @@ def report_tool_test(res):
 # Ollama: install / run / models
 # ---------------------------------------------------------------------------
 
+def _ensure_path_profile(directory):
+    """Put a bin directory on PATH for future shells (marked block, idempotent)."""
+    if directory in os.environ.get("PATH", "").split(os.pathsep):
+        return False
+    marker = "# >>> opencode-local-setup: PATH"
+    profile = os.path.join(HOME, ".profile")
+    text = read_file(profile)
+    if marker not in text:
+        block = ('%s\nexport PATH="%s:$PATH"\n# <<< opencode-local-setup: PATH\n'
+                 % (marker, directory))
+        with open(profile, "a", encoding="utf-8") as fh:
+            if text and not text.endswith("\n"):
+                fh.write("\n")
+            fh.write(block)
+    os.environ["PATH"] = directory + os.pathsep + os.environ.get("PATH", "")
+    return True
+
+
+def install_ollama_tarball(args):
+    """Install Ollama into ~/.local - no sudo and no systemd needed.
+
+    This is the fallback that makes Ollama work on ChromeOS/Chromebooks and on
+    any other Linux where the official install script cannot set up a service.
+    """
+    machine = platform.machine().lower()
+    arch = "arm64" if machine in ("aarch64", "arm64") else "amd64"
+    url = "https://ollama.com/download/ollama-linux-%s.tgz" % arch
+    target = os.path.join(HOME, ".local")
+    info("Trying a user-space Ollama install (%s) ..." % url)
+    if args.dry_run:
+        warn("Dry-run: would download and extract Ollama into %s" % target)
+        return True
+    workdir = tempfile.mkdtemp(prefix="ollama-install-")
+    try:
+        archive = os.path.join(workdir, "ollama.tgz")
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=120) as resp, \
+                open(archive, "wb") as fh:
+            shutil.copyfileobj(resp, fh)
+        import tarfile
+        os.makedirs(target, exist_ok=True)
+        with tarfile.open(archive, "r:gz") as tf:
+            for member in tf.getmembers():
+                dest = os.path.abspath(os.path.join(target, member.name))
+                if dest != target and not dest.startswith(target + os.sep):
+                    continue  # never write outside ~/.local
+                try:
+                    tf.extract(member, target, filter="data")
+                except TypeError:  # Python < 3.12 has no filter argument
+                    tf.extract(member, target)
+        _ensure_path_profile(os.path.join(target, "bin"))
+        if shutil.which("ollama"):
+            ok("Ollama installed in %s" % target)
+            return True
+        fail("The Ollama tarball did not produce a runnable `ollama` binary.")
+        return False
+    except Exception as exc:  # noqa: BLE001 - network/disk problems are reported
+        fail("User-space Ollama install failed: %s" % exc)
+        return False
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def ensure_ollama(args):
     if shutil.which("ollama"):
         ver = run("ollama --version").stdout.strip()
@@ -1351,17 +1467,23 @@ def ensure_ollama(args):
         print("   winget install --id Ollama.Ollama -e")
         print("   or download https://ollama.com/download/windows")
         return False
-    if not shutil.which("curl"):
-        fail("curl is required to install Ollama. Install curl and re-run.")
-        return False
-    sudo = "" if is_root() else "sudo "
-    run("%ssh -c 'curl -fsSL https://ollama.com/install.sh | sh'" % sudo,
-        timeout=900, capture=False)
-    if shutil.which("ollama"):
-        ok("Ollama installed")
+    if shutil.which("curl"):
+        sudo = "" if is_root() else "sudo "
+        run("%ssh -c 'curl -fsSL https://ollama.com/install.sh | sh'" % sudo,
+            timeout=900, capture=False)
+        if shutil.which("ollama"):
+            ok("Ollama installed")
+            return True
+        warn("The official installer did not produce a working `ollama`.")
+    else:
+        warn("curl is missing; skipping the official installer.")
+    if chromeos_info()["chromeos"]:
+        info("ChromeOS: installing Ollama without sudo or systemd ...")
+    if install_ollama_tarball(args) and shutil.which("ollama"):
         return True
-    fail("Automatic install failed. Run manually:")
+    fail("Automatic install failed. Install Ollama manually:")
     print("   curl -fsSL https://ollama.com/install.sh | sh")
+    print("   # or download https://ollama.com/download and extract it")
     return False
 
 
@@ -1379,6 +1501,99 @@ def wait_ollama(seconds=30):
             return True
         time.sleep(1)
     return False
+
+
+def ollama_env_file():
+    return os.path.join(HOME, ".config", "opencode-local-setup", "ollama.env")
+
+
+def ollama_serve_wrapper():
+    return os.path.join(HOME, ".local", "bin", "ollama-serve")
+
+
+def ollama_autostart_block():
+    """Shell-profile block that keeps Ollama alive where systemd is absent."""
+    serve = ollama_serve_wrapper()
+    cmd = '"%s"' % serve if os.path.exists(serve) else "ollama serve"
+    return ("# >>> opencode-local-setup: Ollama\n"
+            "if command -v ollama >/dev/null 2>&1 && ! (command -v pgrep >/dev/null 2>&1 "
+            "&& pgrep -f 'ollama serve' >/dev/null 2>&1); then\n"
+            "  (nohup %s >/dev/null 2>&1 &)\n"
+            "fi\n"
+            "# <<< opencode-local-setup: Ollama\n" % cmd)
+
+
+def ollama_autostart_files():
+    return [os.path.join(HOME, ".profile"), os.path.join(HOME, ".bashrc")]
+
+
+def write_ollama_autostart(args):
+    """Keep Ollama started after login on ChromeOS / systemd-less systems."""
+    if args.dry_run:
+        warn("Dry-run: would add an Ollama autostart block to ~/.profile and ~/.bashrc")
+        return False
+    written = []
+    for profile in ollama_autostart_files():
+        text = re.sub(r"# >>> opencode-local-setup: Ollama.*?"
+                      r"# <<< opencode-local-setup: Ollama\n?", "",
+                      read_file(profile), flags=re.S)
+        if text and not text.endswith("\n"):
+            text += "\n"
+        new = text + ollama_autostart_block()
+        if read_file(profile) == new:
+            written.append(profile)
+            continue
+        try:
+            with open(profile, "w", encoding="utf-8") as fh:
+                fh.write(new)
+            written.append(profile)
+        except OSError as exc:
+            warn("Could not update %s: %s" % (profile, exc))
+    if written:
+        ok("Ollama will start automatically in new shells -> %s"
+           % ", ".join(written))
+    return bool(written)
+
+
+def remove_ollama_autostart(path=None):
+    removed = False
+    for profile in ([path] if path else ollama_autostart_files()):
+        text = read_file(profile)
+        new = re.sub(r"# >>> opencode-local-setup: Ollama.*?"
+                     r"# <<< opencode-local-setup: Ollama\n?", "", text, flags=re.S)
+        if new == text:
+            continue
+        with open(profile, "w", encoding="utf-8") as fh:
+            fh.write(new)
+        removed = True
+    return removed
+
+
+def start_ollama_tuned(args, env, ctx):
+    """Write an env file + wrapper and restart Ollama without systemd."""
+    os.makedirs(os.path.dirname(env), exist_ok=True)
+    with open(env, "w", encoding="utf-8") as fh:
+        for key, val in _tuning_env(ctx).items():
+            fh.write("%s=%s\n" % (key, val))
+    wrapper = ollama_serve_wrapper()
+    os.makedirs(os.path.dirname(wrapper), exist_ok=True)
+    with open(wrapper, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write('#!/bin/sh\n'
+                 'set -a\n'
+                 '[ -f "%s" ] && . "%s"\n'
+                 'set +a\n'
+                 'exec ollama serve "$@"\n' % (env, env))
+    os.chmod(wrapper, 0o755)
+    run("pkill -f 'ollama serve'")
+    time.sleep(1)
+    subprocess.Popen('nohup "%s" >/dev/null 2>&1 &' % wrapper, shell=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if wait_ollama(30):
+        return True
+    # The tuned wrapper failed to start - bring a plain server back.
+    subprocess.Popen("nohup ollama serve >/dev/null 2>&1 &", shell=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return wait_ollama(25)
 
 
 def ensure_running(args):
@@ -1407,11 +1622,15 @@ def ensure_running(args):
         if wait_ollama(15):
             ok("Started Ollama service")
             return True
+    serve = ('"%s"' % ollama_serve_wrapper()
+             if os.path.exists(ollama_serve_wrapper()) else "ollama serve")
     warn("Starting `ollama serve` in the background")
-    subprocess.Popen("nohup ollama serve >/tmp/ollama-serve.log 2>&1 &",
+    subprocess.Popen("nohup %s >/tmp/ollama-serve.log 2>&1 &" % serve,
                      shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if wait_ollama(25):
         ok("Ollama server is responding")
+        if chromeos_info()["chromeos"]:
+            write_ollama_autostart(args)
         return True
     fail("Could not start Ollama")
     return False
@@ -1514,9 +1733,10 @@ def configure_service(ctx, args):
             fh.write(body)
         run("systemctl --user daemon-reload")
         run("systemctl --user restart ollama")
-        ok("Tuned user service (context=%d, q8 KV cache, 1 slot)" % ctx)
-        wait_ollama(30)
-        return "user"
+        if wait_ollama(30):
+            ok("Tuned user service (context=%d, q8 KV cache, 1 slot)" % ctx)
+            return "user"
+        warn("Could not restart the Ollama user service; using a user-space server.")
 
     if run("systemctl list-unit-files ollama.service").stdout.strip().startswith("ollama.service"):
         if args.dry_run:
@@ -1529,12 +1749,22 @@ def configure_service(ctx, args):
                        shell=True, input=body, text=True)
         run("%ssystemctl daemon-reload" % sudo)
         run("%ssystemctl restart ollama" % sudo)
-        ok("Tuned system service (context=%d, q8 KV cache, 1 slot)" % ctx)
-        wait_ollama(30)
-        return "system"
+        if wait_ollama(30):
+            ok("Tuned system service (context=%d, q8 KV cache, 1 slot)" % ctx)
+            return "system"
+        warn("Could not restart the Ollama system service; using a user-space server.")
 
-    warn("No systemd Ollama service found; could not apply env tuning.")
-    return None
+    warn("No systemd Ollama service found; applying tuning to a user-space server.")
+    if args.dry_run:
+        warn("Dry-run: would write %s and restart Ollama with it" % ollama_env_file())
+        return "user-env"
+    if start_ollama_tuned(args, ollama_env_file(), ctx):
+        ok("Tuned user-space Ollama (context=%d, q8 KV cache, 1 slot)" % ctx)
+        if chromeos_info()["chromeos"]:
+            write_ollama_autostart(args)
+        return "user-env"
+    warn("Wrote the tuning file but could not restart Ollama; it applies next start.")
+    return "user-env"
 
 
 # ---------------------------------------------------------------------------
@@ -1660,6 +1890,9 @@ try {
           editor.add({
             name: "run",
             description: TOOL_DESCRIPTION,
+            // Expose the tool directly instead of hiding it inside Code Mode's
+            // `execute` tool - small local models handle one clear tool better.
+            options: { codemode: false },
             input: CMD_SCHEMA,
             async execute(input) {
               const cmd = String(input.cmd ?? "").trim()
@@ -1747,15 +1980,21 @@ def _file_url(path):
     return "file://" + p
 
 
-def write_plugin():
+def plugin_v2_file(cfg_dir=None):
+    """OpenCode 2.x loads plugin directories from <config>/plugins/."""
+    return os.path.join(cfg_dir or CONFIG_DIR, "plugins", "local-run", "index.js")
+
+
+def write_plugin(path=None):
+    target = path or PLUGIN_FILE
     tool_path = choose_tool_path()
     js = (PLUGIN_TEMPLATE
           .replace("__TOOL_URL__", _file_url(tool_path))
           .replace("__LOCAL_PROMPT__", LOCAL_PROMPT.replace('"', '\\"')))
-    os.makedirs(os.path.dirname(PLUGIN_FILE), exist_ok=True)
-    with open(PLUGIN_FILE, "w", newline="\n", encoding="utf-8") as fh:
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, "w", newline="\n", encoding="utf-8") as fh:
         fh.write(js)
-    return _file_url(PLUGIN_FILE)
+    return _file_url(target)
 
 
 def configure_opencode(backend, model, ctx, out_tokens, args):
@@ -1805,27 +2044,34 @@ def configure_opencode(backend, model, ctx, out_tokens, args):
                 "temperature": 0,
                 "prompt": prompt,
                 "tools": {
-                    "bash": True, "read": True, "write": True, "edit": True,
-                    "grep": True, "glob": True, "list": True,
-                    "webfetch": False, "websearch": False, "task": False,
+                    "bash": True, "shell": True, "read": True, "write": True,
+                    "edit": True, "grep": True, "glob": True, "list": True,
+                    "webfetch": False, "websearch": False,
+                    "task": False, "subagent": False,
                     "todowrite": False, "lsp": False, "skill": False,
                     "question": False,
                 },
-                "permission": {"edit": "allow"},
+                "permission": {"edit": "allow", "bash": "allow", "shell": "allow"},
             }
             # Also make Build mode work with the local model + run tool.
             desired["agent"]["build"] = {
                 "model": provider_model,
                 "prompt": prompt,
                 "tools": {
-                    "bash": True, "read": True, "write": True, "edit": True,
-                    "grep": True, "glob": True, "list": True,
-                    "webfetch": False, "websearch": False, "task": False,
+                    "bash": True, "shell": True, "read": True, "write": True,
+                    "edit": True, "grep": True, "glob": True, "list": True,
+                    "webfetch": False, "websearch": False,
+                    "task": False, "subagent": False,
                     "todowrite": False, "lsp": False, "skill": False,
                     "question": False,
                 },
-                "permission": {"edit": "allow"},
+                "permission": {"edit": "allow", "bash": "allow", "shell": "allow"},
             }
+            # OpenCode 2.x permission rules (V1 `permission` above still works).
+            desired["permissions"] = [
+                {"action": "shell", "resource": "*", "effect": "allow"},
+                {"action": "edit", "resource": "*", "effect": "allow"},
+            ]
         else:
             desired["agent"]["build"] = {
                 "model": provider_model,
@@ -1872,7 +2118,8 @@ def configure_opencode(backend, model, ctx, out_tokens, args):
                 merged.pop(key, None)
 
         if args.dry_run:
-            warn("Dry-run: would write %s and %s" % (cfg_file, plugin_file))
+            warn("Dry-run: would write %s, %s and %s" % (
+                cfg_file, plugin_file, plugin_v2_file(cfg_dir)))
             continue
 
         if os.path.exists(cfg_file):
@@ -1881,11 +2128,12 @@ def configure_opencode(backend, model, ctx, out_tokens, args):
             ok("Backed up old config -> %s" % os.path.basename(backup))
 
         if local:
-            # write plugin for this target
-            global PLUGIN_FILE
+            # OpenCode 1.x reads plugin/ (singular); 2.x reads plugins/<name>/.
             PLUGIN_FILE = plugin_file
             write_plugin()
-            ok("Wrote run plugin -> %s" % plugin_file)
+            v2_file = plugin_v2_file(cfg_dir)
+            write_plugin(v2_file)
+            ok("Wrote run plugin -> %s (and %s)" % (plugin_file, v2_file))
         with open(cfg_file, "w", encoding="utf-8") as fh:
             json.dump(merged, fh, indent=2)
             fh.write("\n")
@@ -2214,26 +2462,27 @@ def verify_mcp_tools(args):
     return False
 
 
-def _cursor_base_and_key():
-    # Cursor is always pointed at the local Ollama server - never a cloud model.
-    return OLLAMA_URL + "/v1", "ollama"
+def _cursor_base_and_key(backend=None):
+    # Cursor is always pointed at the local runtime - never a cloud model.
+    return local_api_base(backend), local_api_key(backend)
 
 
-def _cursor_ollama_model(model):
-    """Pick a local Ollama model for Cursor (never a cloud model id)."""
-    return local_ollama_model(model)
+def _cursor_local_model(backend, model):
+    """Pick a local model for Cursor (never a cloud model id)."""
+    return local_model_name(backend, model)
 
 
 def _cursor_reference_text(backend, model, ctx, out_tokens, mcp_file):
-    base, key = _cursor_base_and_key()
-    cursor_model = _cursor_ollama_model(model)
+    base, key = _cursor_base_and_key(backend)
+    cursor_model = _cursor_local_model(backend, model)
+    provider = backend["label"]
     lines = [
         "# Cursor + opencode-local-setup",
         "",
         "Generated by opencode-local-setup %s on %s." % (
             VERSION, time.strftime("%Y-%m-%d %H:%M")),
         "",
-        "Cursor uses your local Ollama model (`%s`)." % cursor_model,
+        "Cursor uses your local model (`%s` from %s)." % (cursor_model, provider),
         "It never uses Cursor-hosted or cloud models.",
         "",
         "## Agent tool (MCP)",
@@ -2245,13 +2494,13 @@ def _cursor_reference_text(backend, model, ctx, out_tokens, mcp_file):
         "3. In Agent mode the model can call `run` (shell), `read_file`,",
         "   `write_file`, `edit_file` and `list_dir` on this computer.",
         "",
-        "## Point Cursor at Ollama (required)",
+        "## Point Cursor at %s (required)" % provider,
         "",
         "Cursor Settings -> Models:",
         "",
         "| Field | Value |",
         "| --- | --- |",
-        "| Provider | Ollama (local) |",
+        "| Provider | OpenAI-compatible (local) |",
         "| Model | `%s` |" % cursor_model,
         "| Context | %d tokens (output %d) |" % (ctx, out_tokens),
         "| Override OpenAI Base URL | `%s` |" % base,
@@ -2259,7 +2508,7 @@ def _cursor_reference_text(backend, model, ctx, out_tokens, mcp_file):
         "",
         "Turn ON the OpenAI-compatible override and enter the values above,",
         "then disable/ignore Cursor's built-in models for this workspace.",
-        "The model runs locally through Ollama, so no Cursor model credits",
+        "The model runs locally through %s, so no Cursor model credits" % provider,
         "or cloud API keys are used.",
         "",
     ]
@@ -2325,7 +2574,7 @@ def configure_cursor(backend, model, ctx, out_tokens, args):
 EXTRA_AI_APPS = ["windsurf", "zed", "continue", "aider", "vscode",
                  "gemini", "claude", "openclaw", "antigravity", "deepseek",
                  "base44", "web", "terminal", "jetbrains", "qwen", "kiro",
-                 "codex", "crush", "amazonq", "droid", "browser"]
+                 "codex", "crush", "amazonq", "droid", "skydive", "browser"]
 ALL_AI_APPS = ["opencode", "cursor"] + EXTRA_AI_APPS
 
 # Agent apps that take an MCP server entry: app id -> (label, config path).
@@ -2401,6 +2650,27 @@ def local_ollama_model(model):
     return MODEL_LADDER[0][0]
 
 
+def local_api_base(backend):
+    """OpenAI-compatible base URL of the chosen local runtime."""
+    if backend and backend.get("url"):
+        return backend_url(backend, "/v1")
+    return OLLAMA_URL + "/v1"
+
+
+def local_api_key(backend):
+    key = (backend or {}).get("api_key")
+    if key and key != "none":
+        return key
+    return (backend or {}).get("id") or "local"
+
+
+def local_model_name(backend, model):
+    """The model id to write into other apps' configs."""
+    if not backend or backend.get("id") == "ollama":
+        return local_ollama_model(model)
+    return model or MODEL_LADDER[0][0]
+
+
 # How to install each app when it is missing. Empty command = manual download.
 APP_INSTALL = {
     "opencode": {"url": "https://opencode.ai",
@@ -2445,6 +2715,10 @@ APP_INSTALL = {
                     "windows": "", "darwin": "", "linux": ""},
     "deepseek": {"url": "https://ollama.com/library/deepseek-r1",
                  "windows": "", "darwin": "", "linux": ""},
+    "skydive": {"url": "https://skydive.com",
+                "windows": "npm install -g skydive-cli",
+                "darwin": "curl -fsSL https://skydive.sh | sh",
+                "linux": "curl -fsSL https://skydive.sh | sh"},
 }
 
 
@@ -2564,6 +2838,9 @@ def app_installed(app):
         return os.path.isdir(os.path.join(HOME, ".aws", "amazonq")) or bool(shutil.which("q"))
     if app == "droid":
         return os.path.isdir(os.path.join(HOME, ".factory")) or bool(shutil.which("droid"))
+    if app == "skydive":
+        return (os.path.isdir(os.path.join(HOME, ".skydive"))
+                or bool(shutil.which("skydive")))
     if app == "browser":
         return bool(find_browsers())
     if app in ("deepseek", "base44", "web", "terminal", "jetbrains"):
@@ -2629,54 +2906,66 @@ def configure_mcp_app(label, path, args):
 def configure_zed(backend, model, ctx, out_tokens, args):
     step(7, "Configuring Zed")
     path = zed_settings_file()
+    chosen = local_model_name(backend, model)
     data = _load_config_json(path)
-    deep_merge(data, {"language_models": {"ollama": {"api_url": OLLAMA_URL}}})
+    if backend["id"] == "ollama":
+        deep_merge(data, {"language_models": {"ollama": {"api_url": OLLAMA_URL}}})
+    else:
+        deep_merge(data, {"language_models": {"openai_compatible": {
+            "opencode-local-setup": {
+                "api_url": local_api_base(backend),
+                "available_models": [{"name": chosen, "display_name": chosen,
+                                      "max_tokens": ctx}],
+            }}}})
     _write_config_json(path, data, args, "Zed")
-    info("In Zed: agent panel -> model picker -> Ollama -> %s" % local_ollama_model(model))
+    info("In Zed: agent panel -> model picker -> %s -> %s" % (
+        backend["label"], chosen))
 
 
 def configure_continue(backend, model, ctx, out_tokens, args):
     step(7, "Configuring Continue.dev")
     path = continue_config_file()
-    chosen = local_ollama_model(model)
+    chosen = local_model_name(backend, model)
+    base = local_api_base(backend)
+    key = local_api_key(backend)
     data = _load_config_json(path)
     models = data.get("models")
     if not isinstance(models, list):
         models = []
     models = [m for m in models
               if not (isinstance(m, dict)
-                      and str(m.get("title", "")).startswith("Ollama ("))]
-    models.append({"title": "Ollama (%s)" % chosen, "provider": "openai",
-                   "model": chosen, "apiBase": OLLAMA_URL + "/v1",
-                   "apiKey": "ollama"})
+                      and str(m.get("title", "")).startswith(("Ollama (", "Local AI (")))]
+    models.append({"title": "Local AI (%s)" % chosen, "provider": "openai",
+                   "model": chosen, "apiBase": base, "apiKey": key})
     data["models"] = models
     _write_config_json(path, data, args, "Continue.dev")
     yaml_path = os.path.join(HOME, ".continue", "config.yaml")
     if os.path.exists(yaml_path):
         warn("Continue also has config.yaml; if it is used, add:")
         print("   models:")
-        print("     - name: Ollama")
+        print("     - name: %s" % backend["label"])
         print("       provider: openai")
         print("       model: %s" % chosen)
-        print("       apiBase: %s/v1" % OLLAMA_URL)
-        print("       apiKey: ollama")
+        print("       apiBase: %s" % base)
+        print("       apiKey: %s" % key)
 
 
 def configure_aider(backend, model, ctx, out_tokens, args):
     step(7, "Configuring Aider")
     path = aider_config_file()
-    chosen = local_ollama_model(model)
+    chosen = local_model_name(backend, model)
     block = ("# >>> opencode-local-setup\n"
-             "openai-api-base: %s/v1\n"
-             "openai-api-key: ollama\n"
+             "openai-api-base: %s\n"
+             "openai-api-key: %s\n"
              "model: openai/%s\n"
-             "# <<< opencode-local-setup\n" % (OLLAMA_URL, chosen))
+             "# <<< opencode-local-setup\n" % (
+                 local_api_base(backend), local_api_key(backend), chosen))
     text = re.sub(r"# >>> opencode-local-setup.*?# <<< opencode-local-setup\n?",
                   "", read_file(path), flags=re.S)
     if text and not text.endswith("\n"):
         text += "\n"
     _write_config_text(path, text + block, args, "Aider")
-    info("Aider will use %s through Ollama." % chosen)
+    info("Aider will use %s through %s." % (chosen, backend["label"]))
 
 
 def web_profile_file():
@@ -2687,11 +2976,11 @@ def configure_web_ai(target, backend, model, ctx, out_tokens, args):
     """Write a copy-paste profile for web-based AI apps (Base44, Open WebUI, ...)."""
     label = "Base44" if target == "base44" else "Web AI"
     step(7, "Configuring %s (web apps)" % label)
-    chosen = local_ollama_model(model)
+    chosen = local_model_name(backend, model)
     profile = {
-        "provider": "Ollama (local)",
-        "openai_base_url": OLLAMA_URL + "/v1",
-        "api_key": "ollama",
+        "provider": "%s (local)" % backend["label"],
+        "openai_base_url": local_api_base(backend),
+        "api_key": local_api_key(backend),
         "model": chosen,
         "context": ctx,
         "max_output_tokens": out_tokens,
@@ -2723,20 +3012,24 @@ def terminal_profile_file():
 
 
 def configure_terminal(backend, model, ctx, out_tokens, args):
-    """Write a shell profile that points terminal AI tools at local Ollama."""
+    """Write a shell profile that points terminal AI tools at the local runtime."""
     step(7, "Configuring terminal AI")
-    chosen = local_ollama_model(model)
+    chosen = local_model_name(backend, model)
+    base = local_api_base(backend)
+    key = local_api_key(backend)
     path = terminal_profile_file()
+    ai_fn = ""
+    if backend["id"] == "ollama":
+        ai_fn = ('function ai { ollama run "%s" @args }\n' % chosen if IS_WINDOWS
+                 else 'ai() { ollama run "%s" "$@"; }\n' % chosen)
     if IS_WINDOWS:
-        body = ('$env:OPENAI_BASE_URL = "%s/v1"\n'
-                '$env:OPENAI_API_KEY = "ollama"\n'
-                '$env:OPENAI_MODEL = "%s"\n'
-                'function ai { ollama run "%s" @args }\n' % (OLLAMA_URL, chosen, chosen))
+        body = ('$env:OPENAI_BASE_URL = "%s"\n'
+                '$env:OPENAI_API_KEY = "%s"\n'
+                '$env:OPENAI_MODEL = "%s"\n%s' % (base, key, chosen, ai_fn))
     else:
-        body = ('export OPENAI_BASE_URL="%s/v1"\n'
-                'export OPENAI_API_KEY="ollama"\n'
-                'export OPENAI_MODEL="%s"\n'
-                'ai() { ollama run "%s" "$@"; }\n' % (OLLAMA_URL, chosen, chosen))
+        body = ('export OPENAI_BASE_URL="%s"\n'
+                'export OPENAI_API_KEY="%s"\n'
+                'export OPENAI_MODEL="%s"\n%s' % (base, key, chosen, ai_fn))
     if args.dry_run:
         warn("Dry-run: would write %s" % path)
         return
@@ -2748,22 +3041,25 @@ def configure_terminal(backend, model, ctx, out_tokens, args):
         info("Activate with: . %s" % path)
     else:
         info("Activate with: source %s" % path)
-    info("Then use: ai   (Ollama chat), or any CLI that reads OPENAI_BASE_URL.")
+    if ai_fn:
+        info("Then use: ai   (Ollama chat), or any CLI that reads OPENAI_BASE_URL.")
+    else:
+        info("Then run any CLI that reads OPENAI_BASE_URL / OPENAI_API_KEY.")
 
 
 def configure_vscode(backend, model, ctx, out_tokens, args):
     step(7, "Configuring VS Code (Cline)")
     path = vscode_settings_file()
-    chosen = local_ollama_model(model)
+    chosen = local_model_name(backend, model)
     data = _load_config_json(path)
     data.update({
         "cline.apiProvider": "openai",
-        "cline.openAiBaseUrl": OLLAMA_URL + "/v1",
-        "cline.openAiApiKey": "ollama",
+        "cline.openAiBaseUrl": local_api_base(backend),
+        "cline.openAiApiKey": local_api_key(backend),
         "cline.openAiModelId": chosen,
     })
     _write_config_json(path, data, args, "VS Code (Cline)")
-    info("Cline now points at Ollama (%s)." % chosen)
+    info("Cline now points at %s (%s)." % (backend["label"], chosen))
 
 
 BROWSERS = {
@@ -2920,8 +3216,13 @@ def find_browsers():
     return unique
 
 
-def configure_browser(args):
+def configure_browser(backend, args):
     step(7, "Configuring browser AI (Ollama extension)")
+    if backend["id"] != "ollama":
+        warn("The browser extension talks to Ollama's API; skipping it for %s."
+             % backend["label"])
+        info("Use LM Studio's own chat window, or install Ollama for the extension.")
+        return
     ext_dir = browser_extension_dir()
     if args.dry_run:
         warn("Dry-run: would write the extension to %s and browser launchers" % ext_dir)
@@ -2931,6 +3232,9 @@ def configure_browser(args):
         with open(os.path.join(ext_dir, name), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(body)
     ok("Wrote browser extension -> %s" % ext_dir)
+    if chromeos_info()["chromeos"]:
+        info("ChromeOS: this extension is for Chromium browsers in the Linux container.")
+        info("ChromeOS Chrome cannot load it - use Page Assist from the Chrome Web Store.")
     browsers = find_browsers()
     if not browsers:
         warn("No Chromium-based browser found.")
@@ -2993,6 +3297,28 @@ def configure_crush(args):
     servers["local-run"] = {"type": "stdio", "command": entry["command"],
                             "args": entry.get("args") or []}
     _write_config_json(path, data, args, "Crush")
+
+
+def configure_skydive(backend, model, args):
+    """Skydive agents run in the cloud; connect them to this machine's tools."""
+    step(7, "Configuring Skydive (cloud coding agent)")
+    cli = shutil.which("skydive")
+    if not cli:
+        warn("Skydive CLI not found.")
+        info("Install it: curl -fsSL https://skydive.sh | sh")
+        info("       or: npm install -g skydive-cli")
+        info("Then re-run this setup, or run the command above yourself.")
+        return
+    ok("Skydive CLI found: %s" % cli)
+    info("Skydive agents run in Skydive's cloud sandbox, so they use Skydive's")
+    info("own models - local Ollama cannot be plugged in as their model.")
+    info("You can still give the agent this computer:")
+    info("  1) skydive portal open          # register this machine")
+    info("  2) skydive chat --share-machine # or press ctrl+t inside a chat")
+    info("     Grants the agent access to this machine (repo, localhost, tools).")
+    info("Optional: skydive import copies commands/memory/MCP from local agents.")
+    info("Local %s stays available to your other apps at %s" % (
+        backend["label"], local_api_base(backend)))
 
 
 def cleanup_browser():
@@ -3086,14 +3412,25 @@ def _cleanup_zed(path):
     if not os.path.exists(path):
         return False
     data = _load_config_json(path)
-    ollama = data.get("language_models", {}).get("ollama") if isinstance(
-        data.get("language_models"), dict) else None
-    if not isinstance(ollama, dict) or ollama.get("api_url") != OLLAMA_URL:
+    langs = data.get("language_models")
+    if not isinstance(langs, dict):
         return False
-    del ollama["api_url"]
-    if not ollama:
-        del data["language_models"]["ollama"]
-    if not data["language_models"]:
+    changed = False
+    ollama = langs.get("ollama")
+    if isinstance(ollama, dict) and ollama.get("api_url") == OLLAMA_URL:
+        del ollama["api_url"]
+        if not ollama:
+            del langs["ollama"]
+        changed = True
+    compat = langs.get("openai_compatible")
+    if isinstance(compat, dict) and "opencode-local-setup" in compat:
+        del compat["opencode-local-setup"]
+        if not compat:
+            del langs["openai_compatible"]
+        changed = True
+    if not changed:
+        return False
+    if not langs:
         del data["language_models"]
     _save_json(path, data)
     return True
@@ -3108,7 +3445,7 @@ def _cleanup_continue(path):
         return False
     kept = [m for m in models
             if not (isinstance(m, dict)
-                    and str(m.get("title", "")).startswith("Ollama ("))]
+                    and str(m.get("title", "")).startswith(("Ollama (", "Local AI (")))]
     if len(kept) == len(models):
         return False
     data["models"] = kept
@@ -3374,10 +3711,10 @@ def summary(backend, model, ctx, out_tokens, hw, service, targets=None):
         print("   %d. Keep your API key in %s (the config references it)." % (nxt, backend.get("env")))
         nxt += 1
     if "cursor" in targets:
-        cursor_base, cursor_key = _cursor_base_and_key()
+        cursor_base, cursor_key = _cursor_base_and_key(backend)
         print("   %d. Cursor: Settings -> Models, enable the OpenAI-compatible override," % nxt)
         print("      Base URL = %s, key = %s, model = %s" % (
-            cursor_base, cursor_key, _cursor_ollama_model(model)))
+            cursor_base, cursor_key, _cursor_local_model(backend, model)))
         print("      Then Settings -> Tools & MCP -> enable 'local-run' and restart Cursor.")
     print()
     if backend["kind"] == "local":
@@ -3480,6 +3817,73 @@ def _oldest_backup(path):
     return backups[0] if backups else None
 
 
+def lmstudio_installed():
+    if shutil.which("lms") or shutil.which("llmster"):
+        return True
+    candidates = [os.path.join(HOME, ".lmstudio"),
+                  os.path.join(HOME, ".cache", "lm-studio"),
+                  os.path.join(HOME, "Applications", "LM Studio.AppImage")]
+    if IS_WINDOWS:
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(HOME, "AppData", "Local")
+        candidates += [os.path.join(base, "Programs", "LM Studio"),
+                       os.path.join(base, "LM-Studio")]
+    elif IS_MAC:
+        candidates.append("/Applications/LM Studio.app")
+    return any(path and os.path.exists(path) for path in candidates)
+
+
+def lmstudio_install_cmd():
+    if IS_WINDOWS:
+        if shutil.which("winget"):
+            return ("winget install --id ElementLabs.LMStudio -e "
+                    "--accept-source-agreements --accept-package-agreements")
+        return ('powershell -NoProfile -Command '
+                '"irm https://lmstudio.ai/install.ps1 | iex"')
+    if IS_MAC and shutil.which("brew"):
+        return "brew install --cask lm-studio"
+    # Linux (including ChromeOS/Crostini): the official headless installer.
+    return "curl -fsSL https://lmstudio.ai/install.sh | bash"
+
+
+def install_lmstudio(args):
+    """Menu action: install LM Studio (a lighter local runtime than Ollama)."""
+    step(0, "Install LM Studio")
+    if lmstudio_installed():
+        ok("LM Studio looks installed already.")
+    else:
+        cmd = lmstudio_install_cmd()
+        info("Install command: %s" % cmd)
+        if args.dry_run:
+            warn("Dry-run: would run the command above")
+            return 0
+        if not args.yes:
+            try:
+                ans = input("Install LM Studio now? [Y/n] ").strip().lower()
+            except EOFError:
+                ans = ""
+            if ans in ("n", "no"):
+                info("Cancelled.")
+                return 0
+        if chromeos_info()["chromeos"]:
+            info("ChromeOS: installing inside the Linux container (Crostini).")
+        res = run(cmd, timeout=1800, capture=False)
+        if res.returncode != 0:
+            warn("The installer failed (exit %s)." % res.returncode)
+            info("Download manually: https://lmstudio.ai/download")
+            return 1
+        ok("LM Studio installer finished.")
+    if shutil.which("lms"):
+        run("lms server start", timeout=120)
+        ok("LM Studio server start requested.")
+    else:
+        info("The headless daemon was installed; the LM Studio window is at "
+             "https://lmstudio.ai/download")
+    info("Next: open LM Studio (or start the llmster daemon) and download a model.")
+    info("Then use it with: %s --backend lmstudio" % os.path.basename(current_program_path()))
+    info("LM Studio serves an OpenAI-compatible API at http://127.0.0.1:1234")
+    return 0
+
+
 def interactive_menu():
     step(0, "Menu")
     resumable = load_resume() is not None
@@ -3488,12 +3892,13 @@ def interactive_menu():
     print("   3) Install this program to a stable location")
     print("   4) Delete this program and restore the previous AI setup")
     print("   5) Fix a broken setup (doctor)")
+    print("   6) Install LM Studio (lighter local AI)")
     if resumable:
-        print("   6) Resume the interrupted setup")
+        print("   7) Resume the interrupted setup")
     print("   0) Quit")
     try:
-        choice = input("Choose [1-5%s/0] (default 1): "
-                       % ("/6" if resumable else "")).strip().lower()
+        choice = input("Choose [1-6%s/0] (default 1): "
+                       % ("/7" if resumable else "")).strip().lower()
     except EOFError:
         choice = ""
     return choice
@@ -3570,6 +3975,9 @@ def do_uninstall(args):
     for _cfg_dir, cfg_file, plugin_file in config_targets():
         if os.path.exists(plugin_file):
             actions.append(("delete", plugin_file, None))
+        v2_dir = os.path.dirname(plugin_v2_file(_cfg_dir))
+        if os.path.exists(v2_dir):
+            actions.append(("delete", v2_dir, None))
         backup = _oldest_backup(cfg_file)
         if backup:
             actions.append(("restore", cfg_file, backup))
@@ -3591,6 +3999,12 @@ def do_uninstall(args):
         actions.append(("cursor-mcp", cursor_mcp_file(), None))
     if os.path.exists(resume_file()):
         actions.append(("delete", resume_file(), None))
+    for path in (ollama_env_file(), ollama_serve_wrapper()):
+        if os.path.exists(path):
+            actions.append(("delete", path, None))
+    for profile in ollama_autostart_files():
+        if "# >>> opencode-local-setup: Ollama" in read_file(profile):
+            actions.append(("ollama-profile", profile, None))
 
     if os.path.isdir(browser_extension_dir()):
         actions.append(("browser", browser_extension_dir(), None))
@@ -3617,6 +4031,8 @@ def do_uninstall(args):
             print("   - remove the local-run MCP entry from %s" % path)
         elif kind == "extra-apps":
             print("   - remove entries written into other AI apps")
+        elif kind == "ollama-profile":
+            print("   - remove the Ollama autostart block from %s" % path)
         else:
             print("   - remove %s" % path)
     if apt_installed:
@@ -3646,6 +4062,10 @@ def do_uninstall(args):
             if kind == "extra-apps":
                 cleanup_extra_apps(args)
                 continue
+            if kind == "ollama-profile":
+                if remove_ollama_autostart(path):
+                    ok("Removed the Ollama autostart block from %s" % path)
+                continue
             if kind == "browser":
                 for path in cleanup_browser():
                     ok("Removed %s" % path)
@@ -3660,7 +4080,8 @@ def do_uninstall(args):
     # clean empty dirs
     for cfg_dir, _cfg_file, plugin_file in config_targets():
         plug_dir = os.path.dirname(plugin_file)
-        for d in (plug_dir, cfg_dir):
+        v2_parent = os.path.dirname(os.path.dirname(plugin_v2_file(cfg_dir)))
+        for d in (plug_dir, v2_parent, cfg_dir):
             try:
                 if os.path.isdir(d) and not os.listdir(d):
                     os.rmdir(d)
@@ -3952,6 +4373,22 @@ def doctor(args):
                 os.remove(cfg_file)
                 ok("Removed broken config (re-run setup to rebuild).")
                 fixed += 1
+    for cfg_dir, _cfg_file, plugin_file in config_targets():
+        v2_file = plugin_v2_file(cfg_dir)
+        if not os.path.exists(plugin_file) or os.path.exists(v2_file):
+            continue
+        problems += 1
+        warn("OpenCode 2.x plugin copy is missing: %s" % v2_file)
+        if args.dry_run:
+            warn("Dry-run: would copy the plugin there")
+            continue
+        try:
+            os.makedirs(os.path.dirname(v2_file), exist_ok=True)
+            shutil.copy2(plugin_file, v2_file)
+            ok("Repaired %s" % v2_file)
+            fixed += 1
+        except OSError as exc:
+            warn("Could not repair it: %s" % exc)
     stale = (glob.glob(os.path.join(tempfile.gettempdir(), "opencode-update-*"))
              + glob.glob(os.path.join(CONFIG_DIR, "*.tmp")))
     for path in stale:
@@ -4046,9 +4483,10 @@ def parse_args():
     p.add_argument("--check-update", action="store_true",
                    help="check GitHub for a newer release and exit")
     p.add_argument("--target", default="auto",
-                   help="apps to configure: auto, all, or a comma list of "
-                        "opencode, cursor, windsurf, zed, continue, aider, vscode, "
-                        "gemini, claude, openclaw, antigravity, deepseek")
+                   help="apps to configure: auto, all, or a comma list of app ids "
+                        "(opencode, cursor, zed, continue, aider, vscode, gemini, "
+                        "claude, qwen, kiro, codex, crush, amazonq, droid, skydive, "
+                        "web, terminal, browser, ...; --choose-apps shows them)")
     modes = p.add_mutually_exclusive_group()
     # Set by the companion app; not part of the public CLI surface.
     modes.add_argument("--slow-mode", action="store_true", help=argparse.SUPPRESS)
@@ -4159,7 +4597,9 @@ def main():
             return do_uninstall(args)
         if choice in ("5", "fix", "doctor"):
             return doctor(args)
-        if choice in ("6", "resume", "r"):
+        if choice in ("6", "lmstudio", "lm-studio", "lm studio"):
+            return install_lmstudio(args)
+        if choice in ("7", "resume", "r"):
             args.resume = True
         if choice in ("0", "q", "quit", "exit"):
             return 0
@@ -4335,16 +4775,19 @@ def main():
         elif target == "terminal":
             configure_terminal(backend, model, ctx, out_tokens, args)
         elif target == "browser":
-            configure_browser(args)
+            configure_browser(backend, args)
         elif target == "codex":
             configure_codex(args)
         elif target == "crush":
             configure_crush(args)
+        elif target == "skydive":
+            configure_skydive(backend, model, args)
         elif target == "jetbrains":
             step(7, "JetBrains Air")
-            chosen = local_ollama_model(model)
+            chosen = local_model_name(backend, model)
             info("In JetBrains Air: AI settings -> OpenAI-compatible provider")
-            info("  Base URL: %s/v1   API key: ollama   Model: %s" % (OLLAMA_URL, chosen))
+            info("  Base URL: %s   API key: %s   Model: %s" % (
+                local_api_base(backend), local_api_key(backend), chosen))
             info("MCP: add a stdio server running: %s --mcp-server" % current_program_path())
         elif target in writers:
             writers[target](backend, model, ctx, out_tokens, args)
