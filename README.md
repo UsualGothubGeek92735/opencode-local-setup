@@ -39,11 +39,13 @@ Every push to `main` automatically builds and publishes a new GitHub Release wit
 | macOS 26 | Apple Silicon | `opencode-local-setup-macos-26-arm64.tar.gz` |
 | Debian/Ubuntu | any | `opencode-local-setup_<version>_all.deb` |
 | Any | any | `opencode-local-setup.py` (run from source, no dependencies) |
+| Windows | any | `opencode-local-setup.cmd` (double-click launcher for the `.py`, no binary) |
 
 Each archive has a matching `.sha256` file. Raw executables are attached too
-(`opencode-local-setup-linux-x86_64`, `opencode-local-setup-windows-x86_64.exe`,
-`opencode-local-setup-macos-15-arm64`, ...), so you can download the binary
-directly without extracting an archive. Get the latest release here:
+(`opencode-local-setup-linux-x86_64`, `opencode-local-setup-macos-15-arm64`,
+...), so you can download the binary directly without extracting an archive.
+Windows deliberately ships **no bare `.exe`** - see *Windows Defender* below.
+Get the latest release here:
 
 **https://github.com/UsualGothubGeek92735/opencode-local-setup/releases/latest**
 
@@ -107,10 +109,51 @@ OpenCode config.
 
 ### Windows
 
+Two ways to run it - both do exactly the same thing.
+
+**Recommended: no binary at all.** Nothing for an antivirus to scan as an
+executable:
+
+1. Download `opencode-local-setup.py` **and** `opencode-local-setup.cmd`
+   from the release page into the same folder.
+2. Double-click `opencode-local-setup.cmd`. It starts the script with your
+   installed Python (`py -3`, then `python`) and prints an install command
+   if Python is missing.
+
+**Or the prebuilt program:**
+
 1. Extract `opencode-local-setup-windows-x86_64.zip`.
-2. Run `opencode-local-setup.exe` from PowerShell or Terminal.
-3. Verify with `Get-FileHash .\opencode-local-setup-windows-x86_64.zip -Algorithm SHA256`
-   and compare it with the `.sha256` file.
+2. Run `opencode-local-setup\opencode-local-setup.exe`.
+3. Verify it first with
+   `Get-FileHash .\opencode-local-setup-windows-x86_64.zip -Algorithm SHA256`
+   and compare against the `.sha256` file.
+
+### Windows Defender / SmartScreen
+
+Microsoft Defender has reported this program as a threat. It is a false
+positive, and the Windows build was changed because of it:
+
+- **The bare `.exe` is no longer published.** A PyInstaller `--onefile`
+  program is a self-extracting payload, which Defender's machine-learning
+  models classify as a packer - and an unsigned exe has no download
+  reputation to fall back on. Windows now ships `--onedir`, i.e. ordinary
+  files next to the launcher, inside the zip.
+- **`opencode-local-setup.cmd` + `opencode-local-setup.py` contains no
+  compiled code at all**, so a scanner has nothing to misread. Use that route
+  if a policy blocks the zip.
+
+Verify a download before running it - compare the hash with the `.sha256`
+file from the same release:
+
+```powershell
+Get-FileHash .\opencode-local-setup-windows-x86_64.zip -Algorithm SHA256
+Get-Content  .\opencode-local-setup-windows-x86_64.sha256
+```
+
+To allow a file you have verified: **Windows Security -> Virus & threat
+protection -> Protection history -> the entry -> Actions -> Allow**. To have
+Microsoft analyse it (this is how false positives get removed for everyone):
+https://www.microsoft.com/wdsi/filesubmission
 
 ### Windows 11
 
@@ -441,6 +484,9 @@ python3 opencode-local-setup.py --list-backends
 # Build a standalone executable
 python3 -m pip install --upgrade pyinstaller
 pyinstaller --onefile --name opencode-local-setup opencode-local-setup.py
+# Windows: use --onedir instead of --onefile. A one-file build is
+# self-extracting, which antivirus heuristics treat as a packer (see the
+# "Windows Defender" section), and the release ships onedir for that reason.
 ```
 
 ## Continuous integration and releases
@@ -452,12 +498,15 @@ pyinstaller --onefile --name opencode-local-setup opencode-local-setup.py
   glibc 2.31 instead of whatever the runner happens to ship, and the arm64 job
   runs on a native arm64 runner rather than an emulated one.
 - Linux and Windows binaries are executed (`--list-backends` and a full
-  `--dry-run`) after build, so broken artifacts are not published.
+  `--dry-run`) after build, so broken artifacts are not published, and on
+  Windows the `opencode-local-setup.cmd` launcher is run through `cmd /c` too.
 - A `debian-package` job builds the `.deb` and a local apt repository on every
   run, so the package is attached to the release as well.
 - When a push to `main` succeeds, the `release` job downloads every artifact,
-  adds `opencode-local-setup.py` as a universal fallback, and creates a new
-  GitHub Release tagged `v0.2.<run_number>` with all archives, the `.deb` and
+  adds `opencode-local-setup.py` as a universal fallback plus
+  `opencode-local-setup.cmd`, the Windows launcher that needs no binary, and
+  creates a new GitHub Release tagged `v0.2.<run_number>` with all archives,
+  the `.deb` and
   `.sha256` files attached.
 
 A `.gitlab-ci.yml` fallback is included for GitLab runners. GitLab CI cannot always
@@ -468,6 +517,26 @@ provide the same macOS/Windows runner labels as GitHub-hosted runners.
 See [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
 ## Updates
+
+### 2026-12-27 (Windows Defender false positive fixed)
+
+- **Microsoft Defender reported the Windows download as a threat - a false
+  positive on an unsigned PyInstaller `--onefile` build**, which is a
+  self-extracting payload that Defender's machine-learning models classify
+  as a packer. The Windows build is now `--onedir` (ordinary files next to
+  the launcher, shipped as a zip) and **the bare `.exe` is no longer
+  published**, so the file that got flagged is gone from releases.
+- **A no-binary Windows route ships with every release:**
+  `opencode-local-setup.cmd` next to `opencode-local-setup.py`. Double-click
+  runs the script with the system Python (`py -3`, then `python`), prints a
+  `winget install` hint when Python is missing and a clear message when the
+  `.py` is not in the same folder. It contains no compiled code, so a
+  scanner has nothing to misread, and CI executes it through `cmd /c` on
+  every push so it cannot rot.
+- Both Windows files are listed in the release `.sha256`, and the README
+  gained a *Windows Defender / SmartScreen* section with the hash check, the
+  **Allow** steps and Microsoft's file-submission link for reporting a false
+  positive.
 
 ### 2026-12-26 (regular Claude and the local model, side by side)
 

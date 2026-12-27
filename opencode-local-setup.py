@@ -102,7 +102,7 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 # Ollama's own default when nothing sets OLLAMA_CONTEXT_LENGTH.
 OLLAMA_DEFAULT_CONTEXT = 4096
 
-VERSION = "0.2.35"
+VERSION = "0.2.36"
 REPO = "UsualGothubGeek92735/opencode-local-setup"
 RELEASES_API = "https://api.github.com/repos/%s/releases/latest" % REPO
 RELEASES_PAGE = "https://github.com/%s/releases/latest" % REPO

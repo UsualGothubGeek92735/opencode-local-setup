@@ -74,9 +74,14 @@ jobs:
         if: runner.os != 'Linux'
         run: python -m pip install --upgrade pip pyinstaller
 
+      # `--onedir` instead of `--onefile`: a one-file build is a self-extracting
+      # payload, which Microsoft Defender's ML models treat as a packer and flag
+      # constantly (our exe is unsigned, so there is no reputation to fall back
+      # on). The onedir build keeps the interpreter in plain files next to the
+      # launcher, which is what an ordinary application looks like.
       - name: Build (Windows)
         if: runner.os == 'Windows'
-        run: pyinstaller --onefile --name opencode-local-setup --icon assets/icon.ico opencode-local-setup.py
+        run: pyinstaller --onedir --name opencode-local-setup --icon assets/icon.ico opencode-local-setup.py
 
       - name: Build (macOS)
         if: runner.os == 'macOS'
@@ -113,8 +118,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          .\dist\opencode-local-setup.exe --list-backends
-          .\dist\opencode-local-setup.exe --dry-run --yes
+          .\dist\opencode-local-setup\opencode-local-setup.exe --list-backends
+          .\dist\opencode-local-setup\opencode-local-setup.exe --dry-run --yes
+          Copy-Item packaging\opencode-local-setup.cmd .
+          cmd /c opencode-local-setup.cmd --list-backends
+          cmd /c opencode-local-setup.cmd --dry-run --yes
+          Remove-Item opencode-local-setup.cmd
 
       - name: Package (Unix)
         if: runner.os != 'Windows'
@@ -133,11 +142,18 @@ jobs:
         shell: pwsh
         run: |
           $out = "opencode-local-setup-${{ matrix.label }}"
-          Copy-Item dist/opencode-local-setup.exe "$out.exe"
-          Compress-Archive -Path dist/opencode-local-setup.exe -DestinationPath "$out.zip"
+          # Ship the whole onedir folder - the exe needs its DLLs - and never a
+          # bare .exe, which is the file Defender flagged as a threat.
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item -Recurse dist/opencode-local-setup "stage/opencode-local-setup"
+          Compress-Archive -Path "stage/opencode-local-setup" -DestinationPath "$out.zip" -Force
+          # No-binary route: double-clicking this runs opencode-local-setup.py
+          # with the system Python, so there is nothing for an antivirus to
+          # flag at all.
+          Copy-Item packaging/opencode-local-setup.cmd "opencode-local-setup.cmd"
           $zipHash = (Get-FileHash "$out.zip" -Algorithm SHA256).Hash.ToLower()
-          $exeHash = (Get-FileHash "$out.exe" -Algorithm SHA256).Hash.ToLower()
-          [IO.File]::WriteAllText("$out.sha256", "$zipHash  $out.zip`n$exeHash  $out.exe`n")
+          $cmdHash = (Get-FileHash "opencode-local-setup.cmd" -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$out.sha256", "$zipHash  $out.zip`n$cmdHash  opencode-local-setup.cmd`n")
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -145,6 +161,7 @@ jobs:
           name: opencode-local-setup-${{ matrix.label }}
           path: |
             opencode-local-setup-${{ matrix.label }}*
+            opencode-local-setup.cmd
           if-no-files-found: error
 
   deb:
