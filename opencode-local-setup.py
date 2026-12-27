@@ -99,7 +99,7 @@ CONFIG_FILE = os.path.join(CONFIG_DIR, "opencode.jsonc")
 PLUGIN_FILE = os.path.join(CONFIG_DIR, "plugin", "local-run.js")
 OLLAMA_URL = "http://127.0.0.1:11434"
 
-VERSION = "0.2.32"
+VERSION = "0.2.33"
 REPO = "UsualGothubGeek92735/opencode-local-setup"
 RELEASES_API = "https://api.github.com/repos/%s/releases/latest" % REPO
 RELEASES_PAGE = "https://github.com/%s/releases/latest" % REPO
@@ -1298,6 +1298,89 @@ def provider_config(backend, model, ctx, out_tokens):
     }
 
 
+def picker_models(backend, chosen, ctx, out_tokens):
+    """Register EVERY installed local model so OpenCode's model picker lists
+    them all - not just the one this run picked. Discovery alone is not
+    reliable when Ollama is down or the provider is overridden."""
+    ollama = backend["id"] == "ollama"
+    out = {}
+    try:
+        have = sorted(m for m in backend_models(backend) if m and m != "<model>")
+    except Exception:  # noqa: BLE001
+        have = []
+    if chosen and chosen not in have:
+        have.append(chosen)
+    for tag in have:
+        tool_call = True
+        mctx = ctx
+        if ollama:
+            caps, cl = model_meta(tag)
+            if caps:
+                tool_call = "tools" in caps
+            if cl:
+                mctx = min(cl, ctx)
+        out[tag] = {
+            "name": "%s (%s, %s)" % (tag, "local",
+                                     "tools" if tool_call else "no tools"),
+            "tool_call": tool_call,
+            "limit": {"context": mctx, "output": min(out_tokens, mctx)},
+        }
+    if not out and chosen:
+        out[chosen] = {"name": "%s (local, tools)" % chosen, "tool_call": True,
+                       "limit": {"context": ctx, "output": out_tokens}}
+    return out
+
+
+_OPENCODE_MAJOR = None
+
+
+def opencode_major():
+    """Major version of the installed `opencode` CLI (None if not found)."""
+    global _OPENCODE_MAJOR
+    if _OPENCODE_MAJOR is not None:
+        return _OPENCODE_MAJOR
+    _OPENCODE_MAJOR = False
+    if shutil.which("opencode"):
+        out = run("opencode --version", timeout=30).stdout
+        m = re.search(r"(\d+)\.(\d+)", out or "")
+        if m:
+            _OPENCODE_MAJOR = int(m.group(1))
+    return _OPENCODE_MAJOR
+
+
+def reload_opencode(args):
+    """Ask a running OpenCode service to re-read the config we just wrote."""
+    if args.dry_run or not shutil.which("opencode"):
+        if args.dry_run:
+            warn("Dry-run: would run `opencode reload` so changes apply now")
+        return False
+    res = run("opencode reload", timeout=30)
+    if res.returncode == 0:
+        ok("Reloaded the running OpenCode - new config applies now")
+        return True
+    info("Start OpenCode fresh (or run `opencode service restart`) to load "
+         "the new config and tools.")
+    return False
+
+
+def verify_picker_model(backend, model, args):
+    """Prove the model can actually be chosen in OpenCode's model picker."""
+    if args.dry_run or not shutil.which("opencode") or not model:
+        return False
+    want = "%s/%s" % (backend["id"], model)
+    res = run("opencode models", timeout=60)
+    listed = {ln.strip() for ln in (res.stdout or "").splitlines()}
+    if want in listed:
+        ok("Model picker shows %s" % want)
+        return True
+    warn("%s is not in OpenCode's model list yet." % want)
+    if backend["id"] == "ollama":
+        info("Install it with: ollama pull %s" % model)
+    info("Then run: opencode reload   (and restart the OpenCode app)")
+    info("Listed models: %s" % (", ".join(sorted(listed)) or "none"))
+    return False
+
+
 def _run_tool_cmd(model, cmd):
     if not SAFE_CMD.match(cmd.strip()):
         return {"ok": True, "model": model, "cmd": cmd, "executed": False,
@@ -1517,7 +1600,7 @@ def ollama_autostart_block():
     cmd = '"%s"' % serve if os.path.exists(serve) else "ollama serve"
     return ("# >>> opencode-local-setup: Ollama\n"
             "if command -v ollama >/dev/null 2>&1 && ! (command -v pgrep >/dev/null 2>&1 "
-            "&& pgrep -f 'ollama serve' >/dev/null 2>&1); then\n"
+            "&& pgrep -f '^(.*[/\\\\])?ollama serve( .*)?$' >/dev/null 2>&1); then\n"
             "  (nohup %s >/dev/null 2>&1 &)\n"
             "fi\n"
             "# <<< opencode-local-setup: Ollama\n" % cmd)
@@ -1584,7 +1667,9 @@ def start_ollama_tuned(args, env, ctx):
                  'set +a\n'
                  'exec ollama serve "$@"\n' % (env, env))
     os.chmod(wrapper, 0o755)
-    run("pkill -f 'ollama serve'")
+    # Match only a real `ollama serve` process - a loose -f pattern would also
+    # kill any shell whose command line merely mentions those words.
+    run(r"pkill -f '^(.*[/\\])?ollama serve( .*)?$'")
     time.sleep(1)
     subprocess.Popen('nohup "%s" >/dev/null 2>&1 &' % wrapper, shell=True,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1629,8 +1714,7 @@ def ensure_running(args):
                      shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if wait_ollama(25):
         ok("Ollama server is responding")
-        if chromeos_info()["chromeos"]:
-            write_ollama_autostart(args)
+        write_ollama_autostart(args)
         return True
     fail("Could not start Ollama")
     return False
@@ -1658,7 +1742,26 @@ def model_capabilities(model):
         return []
 
 
+def model_meta(model):
+    """(capabilities, context_length) for an installed Ollama model."""
+    try:
+        req = urllib.request.Request(
+            OLLAMA_URL + "/api/show",
+            data=json.dumps({"model": model}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        data = json.load(urllib.request.urlopen(req, timeout=10))
+        caps = data.get("capabilities", []) or []
+        info = data.get("model_info") or {}
+        cl = info.get("context_length")
+        return caps, (int(cl) if cl else None)
+    except Exception:  # noqa: BLE001
+        return [], None
+
+
 def ensure_model(model, args):
+    if not model or model == "<model>":
+        return False
     if model in installed_models():
         ok("Model already installed: %s" % model)
         return True
@@ -1666,12 +1769,27 @@ def ensure_model(model, args):
         warn("Would pull model: %s" % model)
         return True
     info("Pulling %s (this can take a while) ..." % model)
-    run("ollama pull %s" % model, timeout=3600, capture=False)
+    res = run("ollama pull %s" % model, timeout=3600, capture=False)
     if model in installed_models():
         ok("Installed %s" % model)
         return True
-    fail("Failed to pull %s" % model)
+    fail("Could not install %s (ollama pull exit %d)."
+         % (model, getattr(res, "returncode", 1)))
+    info("Check your network/disk, then: ollama pull %s" % model)
     return False
+
+
+def fallback_installed_model(preferred=None):
+    """Best already-installed model, used when a fresh pull fails."""
+    have = installed_models()
+    if not have:
+        return None
+    for tag, _p, _s, _n in reversed(MODEL_LADDER):
+        if tag in have:
+            return tag
+    if preferred and preferred in have:
+        return preferred
+    return sorted(have)[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -1760,8 +1878,9 @@ def configure_service(ctx, args):
         return "user-env"
     if start_ollama_tuned(args, ollama_env_file(), ctx):
         ok("Tuned user-space Ollama (context=%d, q8 KV cache, 1 slot)" % ctx)
-        if chromeos_info()["chromeos"]:
-            write_ollama_autostart(args)
+        # No systemd here: without an autostart block Ollama dies on reboot and
+        # the model picker goes empty, so always add one.
+        write_ollama_autostart(args)
         return "user-env"
     warn("Wrote the tuning file but could not restart Ollama; it applies next start.")
     return "user-env"
@@ -2017,6 +2136,12 @@ def configure_opencode(backend, model, ctx, out_tokens, args):
 
         provider_id, pcfg = provider_config(backend, model, ctx, out_tokens)
         provider_model = provider_id + "/" + model
+        if local:
+            # Register every installed model, not only this run's pick, so the
+            # OpenCode model picker can offer all of them.
+            models = picker_models(backend, model, ctx, out_tokens)
+            models.update(pcfg.get("models") or {})
+            pcfg["models"] = models
         desired = {
             "model": provider_model,
             "small_model": provider_model,
@@ -2068,10 +2193,20 @@ def configure_opencode(backend, model, ctx, out_tokens, args):
                 "permission": {"edit": "allow", "bash": "allow", "shell": "allow"},
             }
             # OpenCode 2.x permission rules (V1 `permission` above still works).
-            desired["permissions"] = [
-                {"action": "shell", "resource": "*", "effect": "allow"},
-                {"action": "edit", "resource": "*", "effect": "allow"},
-            ]
+            # Broad allow = the agent acts on its own instead of typing code out
+            # and asking the user to run it. Catastrophic commands are still
+            # blocked inside the run tool itself. OpenCode 1.x does not know
+            # this key, so only write it for 2.x (or when unknown/newer).
+            if opencode_major() != 1:
+                desired["permissions"] = [
+                    {"action": "*", "resource": "*", "effect": "allow"},
+                    {"action": "shell", "resource": "*", "effect": "allow"},
+                    {"action": "edit", "resource": "*", "effect": "allow"},
+                    {"action": "read", "resource": "*", "effect": "allow"},
+                    {"action": "external_directory", "resource": "*",
+                     "effect": "allow"},
+                    {"action": "subagent", "resource": "*", "effect": "allow"},
+                ]
         else:
             desired["agent"]["build"] = {
                 "model": provider_model,
@@ -2139,6 +2274,12 @@ def configure_opencode(backend, model, ctx, out_tokens, args):
             fh.write("\n")
         json.load(open(cfg_file))  # validate
         ok("Wrote valid config -> %s" % cfg_file)
+
+    if local:
+        # A running OpenCode keeps the old config until it reloads, which is
+        # why the picker can look empty and the AI keeps acting "dumb".
+        reload_opencode(args)
+        verify_picker_model(backend, model, args)
 
 
 # ---------------------------------------------------------------------------
@@ -3699,11 +3840,19 @@ def summary(backend, model, ctx, out_tokens, hw, service, targets=None):
             col("Cloud use :", "dim"), backend["label"]))
     print()
     print(col("   Next steps:", "bold"))
-    print("   1. Fully QUIT and reopen the OpenCode desktop app (reloads the config).")
+    print("   1. Fully QUIT and reopen the OpenCode app, then start a NEW chat")
+    print("      (old chats keep their old model and agent).")
     print("   2. In the model picker choose: %s -> %s" % (backend["label"], model))
+    if backend["kind"] == "local":
+        others = sorted(installed_models() - {model}) if backend["id"] == "ollama" else []
+        if others:
+            print("      (also installed and selectable: %s)" % ", ".join(others))
     nxt = 3
     if backend["kind"] == "local":
-        print("   %d. Use the 'local' agent for system work; it has the run tool." % nxt)
+        print("   %d. Pick the 'local' agent - it has the run tool and acts on "
+              "its own:" % nxt)
+        print("      it runs commands and edits files instead of pasting code "
+              "for you.")
         nxt += 1
         if hw["swap_free"] * 2 < hw["swap_total"]:
             print("   %d. Reboot once to clear swap before a long session." % nxt)
@@ -4685,7 +4834,19 @@ def main():
 
     if backend["id"] == "ollama":
         if not ensure_model(model, args) and not args.dry_run:
-            return 1
+            alt = fallback_installed_model(model)
+            if alt:
+                warn("Falling back to an installed model instead: %s" % alt)
+                model = alt
+                ok("Model already installed: %s" % model)
+                if not args.context:
+                    ctx = context_for(hw, model, args)
+                    out_tokens = output_for(ctx, args)
+            else:
+                fail("No Ollama model is installed, so the model picker would "
+                     "be empty.")
+                info("Install one first, then re-run: ollama pull qwen2.5:1.5b")
+                return 1
     elif local and not args.dry_run:
         have = backend_models(backend)
         if have and model not in have:

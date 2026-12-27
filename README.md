@@ -271,13 +271,25 @@ this machine's CPU/GPU.
 ## What it writes
 
 - OpenCode config at `~/.config/opencode/opencode.jsonc` (backed up before changes).
+  It registers **every installed local model** (with context size and tool
+  support) so the OpenCode model picker can offer all of them, not only the
+  model this run picked.
 - A `run` plugin for OpenCode 1.x at `~/.config/opencode/plugin/local-run.js`
   and for OpenCode 2.x at `~/.config/opencode/plugins/local-run/index.js`, giving
   small local models a reliable shell-command tool outside Code Mode.
+- Broad `permissions` (`*:*:allow`, including `external_directory`) so the
+  agent runs commands and edits files on its own instead of pasting code and
+  asking you to run it. Only catastrophic commands (root wipe / fork bomb) are
+  still refused, inside the tool itself.
 - When Cursor is installed (or with `--target cursor`/`both`): `~/.cursor/mcp.json`
   registers the `local-run` MCP server, and `~/.cursor/opencode-local-setup.md`
   records the local base URL, key and model to enable in Cursor's Models settings.
 - Ollama tuning for low-memory CPUs: context size, quantized KV cache, one slot.
+- Where systemd is absent (ChromeOS, some minimal Linux): an Ollama autostart
+  block in `~/.profile` and `~/.bashrc`, so Ollama - and therefore the local
+  models in the picker - come back after a reboot.
+- After writing the config the script runs `opencode reload` and verifies the
+  model shows up in `opencode models`, printing the exact fix if it does not.
 - No API keys are read or written anywhere.
 
 ## Cursor
@@ -408,6 +420,30 @@ provide the same macOS/Windows runner labels as GitHub-hosted runners.
 See [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
 ## Updates
+
+### 2026-12-26 (models in the picker, agent acts alone, Ollama autostart)
+
+- **Every installed model is selectable in OpenCode's model picker.** The
+  config now registers all installed local models (context size and tool
+  support per model), the script runs `opencode reload` so a running OpenCode
+  picks the new config up immediately, and it verifies with `opencode models`
+  that `ollama/<model>` is really listed - printing `ollama pull <model>` as
+  the fix when it is not.
+- **The AI acts on its own.** The 2.x `permissions` rules now allow everything
+  (`*:*:allow`, `shell`, `edit`, `read`, `external_directory`, `subagent`), so
+  the local model gets no approval prompts: it runs the commands and writes
+  the files itself instead of typing code out for you to copy. Verified
+  through the running service (no `--auto`): the model ran `uname -s` and
+  created a file with the exact requested content.
+- **A failed model download no longer leaves you with an empty picker.** If
+  `ollama pull` fails, the setup falls back to the best already-installed
+  model instead of aborting; with no model at all it prints the exact command
+  to run.
+- **Ollama autostarts on any systemd-less machine** (the `~/.profile` /
+  `~/.bashrc` block was ChromeOS-only before), so after a reboot the local
+  models are still reachable and still show up in the picker.
+- Tightened `pkill -f 'ollama serve'` to match only a real Ollama server
+  process, so shells that merely mention those words are not killed.
 
 ### 2026-12-20 (ChromeOS, Skydive, LM Studio menu, real tool access)
 
