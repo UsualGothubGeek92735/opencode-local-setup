@@ -252,6 +252,7 @@ this machine's CPU/GPU.
 | `--context N` | Override context length |
 | `--output N` | Override maximum output tokens |
 | `--target T` | `auto` (default), `all`, or a comma list of apps (see below) |
+| `--claude-mode` | `auto` (default): `claude` stays regular, `claude-local` is local; `local`: both local; `regular`: no local model for Claude Code |
 | `--menu` | Choose interactively: set up, update, install, delete, fix |
 | `--resume` | Continue an interrupted setup where it stopped |
 | `--choose-apps` | Pick which AI apps to use; install missing ones |
@@ -342,17 +343,37 @@ same local model (Ollama by default) - no cloud keys are involved:
 | `crush` | `~/.config/crush/crush.json` (`local-run` MCP tools) |
 | `browser` | A Chromium extension + launchers that talk to local Ollama |
 
-**Claude Code runs on your local Ollama model.** Ollama serves the Anthropic
-Messages API (`/v1/messages`) itself, so no proxy is needed: the script writes
-`~/.claude/settings.json` with `ANTHROPIC_BASE_URL`, a dummy
-`ANTHROPIC_AUTH_TOKEN` and every model alias (`ANTHROPIC_MODEL`,
-`ANTHROPIC_DEFAULT_*_MODEL`, ...) pointed at the local model, then tests the
-endpoint with a real tool-calling request. Claude Code gets the `local-run`
-MCP tools too, and Claude Desktop keeps Anthropic's hosted model (it cannot
-switch models) with the same MCP tools. No cloud API keys are written by this
-script. Gemini CLI keeps its own hosted model and gets the `local-run` MCP
-tools. MCP entries are merged into the app's existing config, so app updates
-do not lose settings.
+**Claude Code keeps your regular Claude *and* runs on the local Ollama
+model.** Ollama serves the Anthropic Messages API (`/v1/messages`) itself, so
+no proxy is needed: the script writes the local-model env
+(`ANTHROPIC_BASE_URL`, a dummy `ANTHROPIC_AUTH_TOKEN` and every model alias -
+`ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_*_MODEL`, ...) into its own file,
+`~/.claude/ollama-settings.json`, and adds a launcher:
+
+| command | model |
+| --- | --- |
+| `claude` | your regular Anthropic Claude - untouched, `/login` still works |
+| `claude-local` | the local Ollama model, no login or API key needed |
+
+The split is not cosmetic. Claude Code applies the `env` block of
+`~/.claude/settings.json` **over** its OAuth login, so as soon as our URL
+lands there plain `claude` can never reach Anthropic again - measured on
+Claude Code 2.1.358, that file beats both the process environment and a
+`--settings` file is the only thing that beats *it*. `claude-local` therefore
+passes our file as `claude --settings …`; on Claude Code builds without that
+flag it sources `~/.claude/ollama-env.sh` instead. An older install that
+already wrote the global file has it cleaned up on the next run, and
+`--uninstall` removes the launcher, the settings file and that env.
+
+`--claude-mode` picks the behaviour: `auto` (default) = the table above,
+`local` = plain `claude` uses the local model too, `regular` = no local model
+is written for Claude Code at all. Claude Desktop keeps Anthropic's hosted
+model (it cannot switch models) and gets the same `local-run` MCP tools.
+
+The endpoint is verified with a real tool-calling request. No cloud API keys
+are written by this script. Gemini CLI keeps its own hosted model and gets the
+`local-run` MCP tools. MCP entries are merged into the app's existing config,
+so app updates do not lose settings.
 
 Claude Code is a demanding client and the script compensates for both things
 that otherwise make it fail:
@@ -370,8 +391,8 @@ that otherwise make it fail:
   rather than claiming success.
 
 If Claude Code itself is missing, `--target claude` (or `--yes`) installs it
-into `~/.local` on Linux - no root needed - and the config is written either
-way, so it picks up the local model on first launch.
+into `~/.local` on Linux - no root needed - and the settings are written
+either way, so `claude-local` works on first launch.
 
 **Skydive** agents run in Skydive's cloud sandbox, so they use Skydive's own
 models - local Ollama cannot be plugged in as their model. The script checks the
@@ -447,6 +468,28 @@ provide the same macOS/Windows runner labels as GitHub-hosted runners.
 See [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
 ## Updates
+
+### 2026-12-26 (regular Claude and the local model, side by side)
+
+- **Claude Code works both ways now.** Plain `claude` stays on your regular
+  Anthropic Claude (its OAuth login and `/login` keep working) and the local
+  model moved to `claude-local`, which loads `~/.claude/ollama-settings.json`
+  with `claude --settings ...`. The split exists because of precedence,
+  measured on Claude Code 2.1.358: the `env` block of
+  `~/.claude/settings.json` beats both the process environment and the OAuth
+  login, so our URL in that file locked every session - including a later
+  `/login` - onto Ollama. Only `--settings` beats that file; older builds
+  without the flag get `~/.claude/ollama-env.sh` sourced instead.
+- **`--claude-mode auto|local|regular`** chooses the behaviour: `auto`
+  (default) keeps regular Claude as `claude` and adds `claude-local`, `local`
+  makes plain `claude` use the local model too (the previous behaviour), and
+  `regular` writes no local model for Claude Code at all. `auto`/`regular`
+  also remove our env from `~/.claude/settings.json` left by earlier runs -
+  and only when the base URL is one this script wrote, so a gateway you
+  configured yourself is never touched.
+- `claude-local` is written to `~/.local/bin` (`.cmd` on Windows), fails with
+  a clear install hint when the CLI is missing, and `--uninstall` removes the
+  launcher, both settings files and that env.
 
 ### 2026-12-26 (Claude Code runs on local Ollama)
 

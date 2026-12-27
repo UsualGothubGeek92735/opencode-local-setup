@@ -84,6 +84,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -101,7 +102,7 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 # Ollama's own default when nothing sets OLLAMA_CONTEXT_LENGTH.
 OLLAMA_DEFAULT_CONTEXT = 4096
 
-VERSION = "0.2.34"
+VERSION = "0.2.35"
 REPO = "UsualGothubGeek92735/opencode-local-setup"
 RELEASES_API = "https://api.github.com/repos/%s/releases/latest" % REPO
 RELEASES_PAGE = "https://github.com/%s/releases/latest" % REPO
@@ -842,7 +843,9 @@ CLAUDE_SERVER_MIN_CONTEXT = 16384
 
 def apply_claude_context(ctx, hw, args, targets):
     """Grow ctx to what Claude Code needs; returns the context to use."""
-    if "claude" not in targets:
+    # `--claude-mode regular` never points Claude Code at the local model, so
+    # there is no first prompt to fit and no reason to spend the RAM on it.
+    if "claude" not in targets or claude_mode(args) == "regular":
         return ctx
     # Big machines get the full window; small ones get just enough for Claude
     # Code's first prompt, because the KV cache is what costs the RAM.
@@ -2941,6 +2944,171 @@ def claude_cli():
     return None
 
 
+# ---------------------------------------------------------------------------
+# Claude Code, both ways: a regular Anthropic Claude AND the local model
+# ---------------------------------------------------------------------------
+# `~/.claude/settings.json` is Claude Code's own file - when our local-model
+# env lands there, plain `claude` can never reach Anthropic again (the env
+# wins over OAuth, and even `/login` cannot undo it). So the local model gets
+# its own settings file plus a `claude-local` launcher, and the global file is
+# left to Claude Code itself.
+
+def claude_local_settings_file():
+    """Our Claude Code settings - the local-model `env` block lives here."""
+    return os.path.join(HOME, ".claude", "ollama-settings.json")
+
+
+def claude_local_env_file():
+    """Shell exports for Claude Code builds that have no `--settings` flag."""
+    return os.path.join(HOME, ".claude", "ollama-env.sh")
+
+
+def claude_local_cmd():
+    name = "claude-local.cmd" if IS_WINDOWS else "claude-local"
+    return os.path.join(HOME, ".local", "bin", name)
+
+
+def claude_mode(args):
+    return getattr(args, "claude_mode", None) or "auto"
+
+
+def _read_json_dict(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001 - missing/unreadable means "not set up"
+        return {}
+
+
+def claude_regular_usable():
+    """True when plain `claude` can use Anthropic's real Claude."""
+    oauth = _read_json_dict(
+        os.path.join(HOME, ".claude", ".credentials.json")).get("claudeAiOauth") or {}
+    if oauth.get("accessToken"):
+        return True
+    user = _read_json_dict(os.path.join(HOME, ".claude.json"))
+    if user.get("oauthAccount"):
+        return True
+    if (user.get("customApiKeyResponses") or {}).get("approved"):
+        return True
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        return True
+    settings = _read_json_dict(claude_settings_file())
+    if settings.get("apiKeyHelper"):
+        return True
+    env = settings.get("env") if isinstance(settings.get("env"), dict) else {}
+    if env.get("ANTHROPIC_API_KEY"):
+        return True
+    # A base URL of our own is not a regular Claude setup - it is our write.
+    base = (env.get("ANTHROPIC_BASE_URL") or "").rstrip("/")
+    return bool(base) and base not in claude_our_base_urls()
+
+
+def claude_our_base_urls():
+    """Every local base URL this script is known to have written."""
+    known = {OLLAMA_URL.rstrip("/")}
+    ours = _read_json_dict(claude_local_settings_file()).get("env") or {}
+    base = (ours.get("ANTHROPIC_BASE_URL") or "").rstrip("/")
+    if base:
+        known.add(base)
+    return known
+
+
+def write_claude_local_env_file(env, args):
+    """Write the `export` file claude-local falls back to."""
+    path = claude_local_env_file()
+    if args.dry_run:
+        warn("Dry-run: would write %s" % path)
+        return path
+    lines = ["# Claude Code on the local model - made by opencode-local-setup.",
+             "# Sourced by claude-local when Claude Code has no --settings flag."]
+    lines += ["export %s=%s" % (key, shlex.quote(str(env[key])))
+              for key in sorted(env)]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return path
+
+
+def write_claude_local_launcher(args):
+    """Create `claude-local`: Claude Code on the local model, `claude` untouched."""
+    path = claude_local_cmd()
+    settings = claude_local_settings_file()
+    env_file = claude_local_env_file()
+    if args.dry_run:
+        warn("Dry-run: would write %s" % path)
+        return path
+    if IS_WINDOWS:
+        body = ('@echo off\r\n'
+                'rem Claude Code on your local model - made by opencode-local-setup\r\n'
+                'where claude >nul 2>nul\r\n'
+                'if errorlevel 1 echo Claude Code is not installed & exit /b 127\r\n'
+                'claude --settings "%s" %%*\r\n' % settings)
+    else:
+        body = (
+            "#!/bin/sh\n"
+            "# Claude Code on your local model - made by opencode-local-setup.\n"
+            "# Plain `claude` is left alone, so a regular Claude login keeps working.\n"
+            'if ! command -v claude >/dev/null 2>&1; then\n'
+            '  echo "Claude Code is not installed yet. Install it with:" >&2\n'
+            '  echo "  npm install -g @anthropic-ai/claude-code" >&2\n'
+            "  exit 127\n"
+            "fi\n"
+            'if claude --help 2>&1 | grep -q -- "--settings"; then\n'
+            '  exec claude --settings "%s" "$@"\n'
+            "fi\n"
+            '. "%s"\n'
+            'exec claude "$@"\n' % (settings, env_file))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(body)
+    if not IS_WINDOWS:
+        os.chmod(path, 0o755)
+    ok("Wrote %s" % path)
+    bindir = os.path.dirname(path)
+    if bindir not in (os.environ.get("PATH") or "").split(os.pathsep):
+        info("Add %s to your PATH to run it as `claude-local`." % bindir)
+    return path
+
+
+def remove_claude_local_launcher():
+    """Drop the launcher(s) we may have created (both platform spellings)."""
+    removed = []
+    for name in ("claude-local", "claude-local.cmd"):
+        path = os.path.join(HOME, ".local", "bin", name)
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+                removed.append(path)
+            except OSError as exc:  # noqa: BLE001
+                warn("Could not remove %s: %s" % (path, exc))
+    return removed
+
+
+def strip_claude_local_env(args=None):
+    """Take our local-model env back out of ~/.claude/settings.json.
+
+    Only keys we are known to have written are removed, and only when the
+    base URL is one of ours - a gateway the user configured is never touched.
+    """
+    path = claude_settings_file()
+    data = _load_config_json(path)
+    env = data.get("env")
+    if not isinstance(env, dict):
+        return False
+    if (env.get("ANTHROPIC_BASE_URL") or "").rstrip("/") not in claude_our_base_urls():
+        return False
+    for key in CLAUDE_ENV_KEYS:
+        env.pop(key, None)
+    if not env:
+        data.pop("env", None)
+    _write_config_json(path, data, args, "Claude Code")
+    ok("Removed the local model from ~/.claude/settings.json - plain `claude` "
+       "is regular Claude again")
+    return True
+
+
 def windsurf_mcp_file():
     return os.path.join(HOME, ".codeium", "windsurf", "mcp_config.json")
 
@@ -3208,7 +3376,7 @@ def _save_json(path, data):
 
 
 def _write_config_text(path, text, args, label):
-    if args.dry_run:
+    if args is not None and args.dry_run:
         warn("Dry-run: would write %s" % path)
         return False
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -3256,6 +3424,22 @@ def claude_base_url(backend):
     if base.endswith("/v1"):
         base = base[:-3]
     return base
+
+
+# Every key claude_env() writes. strip_claude_local_env() removes exactly
+# these from ~/.claude/settings.json - keep the two in sync.
+CLAUDE_ENV_KEYS = (
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_SUBAGENT_MODEL",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+)
 
 
 def claude_env(backend, model, ctx):
@@ -3323,38 +3507,75 @@ def verify_claude_endpoint(backend, model, args):
 
 
 def configure_claude(backend, model, ctx, out_tokens, args):
-    """Point Claude Code at the local model through ~/.claude/settings.json."""
-    step(7, "Configuring Claude Code (local model)")
+    """Set Claude Code up both ways: regular Claude and the local model."""
+    step(7, "Configuring Claude Code")
     if backend.get("kind") != "local":
         info("Cloud backend selected - Claude Code keeps its own Anthropic "
              "connection.")
         return False
-    path = claude_settings_file()
-    data = _load_config_json(path)
-    env = data.get("env")
-    if not isinstance(env, dict):
-        env = {}
-    data["env"] = env
-    # Claude Code compares its own ~12k-token prompt against this number before
-    # sending anything, and refuses below ~28000 - so always declare the full
-    # window, whatever the server is currently able to give.
+    mode = claude_mode(args)
     serving = effective_context(ctx)
     declared = CLAUDE_CODE_WINDOW
-    env.update(claude_env(backend, model, declared))
-    _write_config_json(path, data, args, "Claude Code")
     chosen = local_model_name(backend, model)
-    info("Claude Code now runs on %s (%s) - no Anthropic login or API key."
-         % (backend["label"], chosen))
-    if claude_cli():
-        info("Start it with: claude   (a NEW session picks up the settings)")
-        info("First launch may ask about authentication once - pick the "
-             "API-key/token option.")
+    env = claude_env(backend, model, declared)
+
+    if mode == "regular":
+        # Regular Claude only: Claude Code's own settings stay pristine.
+        strip_claude_local_env(args)
+        if remove_claude_local_launcher() and not args.dry_run:
+            ok("Removed the claude-local launcher")
+        for path in (claude_local_settings_file(), claude_local_env_file()):
+            if os.path.exists(path):
+                if args.dry_run:
+                    warn("Dry-run: would remove %s" % path)
+                else:
+                    os.remove(path)
+        info("Claude Code keeps Anthropic's models - nothing local was "
+             "written into it.")
+        info("Its local-run MCP tools still run on this machine.")
+        return True
+
+    # The local model always gets its own settings file + launcher, so plain
+    # `claude` stays free for a regular Anthropic Claude.
+    local_path = claude_local_settings_file()
+    local_data = _load_config_json(local_path)
+    local_env = local_data.get("env")
+    if not isinstance(local_env, dict):
+        local_env = {}
+    local_data["env"] = local_env
+    local_env.update(env)
+    _write_config_json(local_path, local_data, args, "Claude Code (local model)")
+    write_claude_local_env_file(env, args)
+    write_claude_local_launcher(args)
+
+    if mode == "local":
+        # Opt-in: plain `claude` also runs the local model (the old behaviour).
+        path = claude_settings_file()
+        data = _load_config_json(path)
+        global_env = data.get("env")
+        if not isinstance(global_env, dict):
+            global_env = {}
+        data["env"] = global_env
+        global_env.update(env)
+        _write_config_json(path, data, args, "Claude Code")
+        info("claude -> %s (%s) - no Anthropic login or API key."
+             % (backend["label"], chosen))
+        info("`claude-local` runs the same local model if you switch back.")
     else:
+        # Default: never take Claude Code away from a regular Claude login.
+        strip_claude_local_env(args)
+        info("claude       -> your regular Claude (Anthropic login, untouched)")
+        info("claude-local -> %s (%s)" % (backend["label"], chosen))
+        if not claude_regular_usable():
+            info("No Claude account is set up here yet: run `claude` and pick "
+                 "/login to")
+            info("use the real Claude - `claude-local` needs no login at all.")
+    if not claude_cli():
         info("Claude Code is not installed yet. Install it with:")
         info("   %s" % (app_install_cmd("claude")
                         or "npm install -g @anthropic-ai/claude-code"))
-        info("The settings are already written, so it will use the local "
-             "model right away.")
+        info("The settings are already written, so it uses the local model "
+             "right away.")
     if backend["id"] != "ollama":
         warn("%s does not serve the Anthropic /v1/messages API that Claude "
              "Code calls." % backend["label"])
@@ -3876,6 +4097,18 @@ def cleanup_extra_apps(args):
                 ok("Restored %s config" % label)
         except Exception as exc:  # noqa: BLE001
             warn("Could not clean %s: %s" % (label, exc))
+    # Claude Code: give its own settings back and drop our launcher/files.
+    try:
+        if strip_claude_local_env():
+            done.append("Claude Code")
+        if remove_claude_local_launcher():
+            done.append("claude-local launcher")
+        for path in (claude_local_settings_file(), claude_local_env_file()):
+            if os.path.exists(path):
+                os.remove(path)
+                done.append(os.path.basename(path))
+    except Exception as exc:  # noqa: BLE001
+        warn("Could not clean Claude Code: %s" % (exc,))
     return done
 
 
@@ -4147,7 +4380,8 @@ def prune_models(keep, args):
 # summary
 # ---------------------------------------------------------------------------
 
-def summary(backend, model, ctx, out_tokens, hw, service, targets=None):
+def summary(backend, model, ctx, out_tokens, hw, service, targets=None,
+            claude_note=None):
     targets = targets or ["opencode"]
     step(9, "Done")
     print("   %s %s" % (col("Provider  :", "dim"), backend["label"]))
@@ -4188,6 +4422,11 @@ def summary(backend, model, ctx, out_tokens, hw, service, targets=None):
             print("   %d. Reboot once to clear swap before a long session." % nxt)
     else:
         print("   %d. Keep your API key in %s (the config references it)." % (nxt, backend.get("env")))
+        nxt += 1
+    if claude_note:
+        print("   %d. Claude Code:" % nxt)
+        for line in claude_note:
+            print("      %s" % line)
         nxt += 1
     if "cursor" in targets:
         cursor_base, cursor_key = _cursor_base_and_key(backend)
@@ -4478,7 +4717,11 @@ def do_uninstall(args):
         actions.append(("cursor-mcp", cursor_mcp_file(), None))
     if os.path.exists(resume_file()):
         actions.append(("delete", resume_file(), None))
-    for path in (ollama_env_file(), ollama_serve_wrapper()):
+    for path in (ollama_env_file(), ollama_serve_wrapper(),
+                 claude_local_settings_file(), claude_local_env_file(),
+                 claude_local_cmd(),
+                 os.path.join(HOME, ".local", "bin", "claude-local"),
+                 os.path.join(HOME, ".local", "bin", "claude-local.cmd")):
         if os.path.exists(path):
             actions.append(("delete", path, None))
     for profile in ollama_autostart_files():
@@ -4966,6 +5209,13 @@ def parse_args():
                         "(opencode, cursor, zed, continue, aider, vscode, gemini, "
                         "claude, qwen, kiro, codex, crush, amazonq, droid, skydive, "
                         "web, terminal, browser, ...; --choose-apps shows them)")
+    p.add_argument("--claude-mode", choices=("auto", "local", "regular"),
+                   default="auto", dest="claude_mode",
+                   help="how Claude Code gets a model: 'auto' (default) leaves "
+                        "plain `claude` on your regular Anthropic Claude and "
+                        "adds `claude-local` for the local model, 'local' makes "
+                        "plain `claude` use the local model too, 'regular' "
+                        "configures no local model for Claude Code at all")
     modes = p.add_mutually_exclusive_group()
     # Set by the companion app; not part of the public CLI surface.
     modes.add_argument("--slow-mode", action="store_true", help=argparse.SUPPRESS)
@@ -5310,7 +5560,24 @@ def main():
         else:
             info("Pruning is only supported for Ollama; skipping.")
 
-    summary(backend, model, ctx, out_tokens, hw, service, targets)
+    claude_note = None
+    if "claude" in (targets or []) and backend["kind"] == "local":
+        mode = claude_mode(args)
+        if mode == "regular":
+            claude_note = ["plain `claude` stays on your Anthropic Claude;",
+                           "no local model was written into Claude Code."]
+        elif mode == "local":
+            claude_note = ["plain `claude` runs on the local model;",
+                           "`claude-local` is the same thing, kept for later."]
+        else:
+            if claude_regular_usable():
+                head = "`claude` = your regular Claude (login intact),"
+            else:
+                head = "`claude` = your regular Claude (run /login first),"
+            claude_note = [head,
+                           "`claude-local` = the local model, no login needed."]
+    summary(backend, model, ctx, out_tokens, hw, service, targets,
+            claude_note=claude_note)
     if not args.dry_run:
         clear_resume()
     return 0
