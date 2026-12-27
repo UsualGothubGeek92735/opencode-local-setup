@@ -330,7 +330,7 @@ same local model (Ollama by default) - no cloud keys are involved:
 | `aider` | `~/.aider.conf.yml` (OpenAI-compatible Ollama model) |
 | `vscode` | VS Code `settings.json` (Cline pointed at Ollama) |
 | `gemini` | `~/.gemini/settings.json` (`local-run` MCP tools) |
-| `claude` | `~/.claude.json` (`local-run` MCP tools) |
+| `claude` | `~/.claude.json` (MCP tools) + `~/.claude/settings.json` (local model) |
 | `openclaw` | `~/.openclaw/openclaw.json` (`local-run` MCP tools) |
 | `antigravity` | `~/.antigravity/mcp.json` (`local-run` MCP tools) |
 | `deepseek` | Note only: DeepSeek apps are cloud; use a DeepSeek model through Ollama |
@@ -342,9 +342,36 @@ same local model (Ollama by default) - no cloud keys are involved:
 | `crush` | `~/.config/crush/crush.json` (`local-run` MCP tools) |
 | `browser` | A Chromium extension + launchers that talk to local Ollama |
 
-Claude Code and Gemini CLI keep their own hosted model, but get the local
-`local-run` MCP tools; no cloud API keys are written by this script. MCP entries
-are merged into the app's existing config, so app updates do not lose settings.
+**Claude Code runs on your local Ollama model.** Ollama serves the Anthropic
+Messages API (`/v1/messages`) itself, so no proxy is needed: the script writes
+`~/.claude/settings.json` with `ANTHROPIC_BASE_URL`, a dummy
+`ANTHROPIC_AUTH_TOKEN` and every model alias (`ANTHROPIC_MODEL`,
+`ANTHROPIC_DEFAULT_*_MODEL`, ...) pointed at the local model, then tests the
+endpoint with a real tool-calling request. Claude Code gets the `local-run`
+MCP tools too, and Claude Desktop keeps Anthropic's hosted model (it cannot
+switch models) with the same MCP tools. No cloud API keys are written by this
+script. Gemini CLI keeps its own hosted model and gets the `local-run` MCP
+tools. MCP entries are merged into the app's existing config, so app updates
+do not lose settings.
+
+Claude Code is a demanding client and the script compensates for both things
+that otherwise make it fail:
+
+- **Its own prompt is ~12000 tokens** (system prompt + tool schemas) and it
+  refuses to send anything unless its window is at least ~28000 tokens -
+  16384, 20000 and 24576 all fail with `Prompt is too long`. The script
+  therefore always writes `CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768`, and raises
+  the Ollama context to 16384 (32768 on machines with 8 GB+ of RAM) when
+  `claude` is one of the targets, so the first prompt actually fits.
+- **The running server must agree.** After tuning, the script asks the systemd
+  unit what it is really configured with instead of trusting its own write,
+  and if sudo needs a password it prints the three commands that apply the
+  staged drop-in (`~/.config/opencode-local-setup/ollama-system-tuning.conf`)
+  rather than claiming success.
+
+If Claude Code itself is missing, `--target claude` (or `--yes`) installs it
+into `~/.local` on Linux - no root needed - and the config is written either
+way, so it picks up the local model on first launch.
 
 **Skydive** agents run in Skydive's cloud sandbox, so they use Skydive's own
 models - local Ollama cannot be plugged in as their model. The script checks the
@@ -420,6 +447,38 @@ provide the same macOS/Windows runner labels as GitHub-hosted runners.
 See [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
 ## Updates
+
+### 2026-12-26 (Claude Code runs on local Ollama)
+
+- **Claude support.** The script detects Claude Code (`claude`, `~/.claude/`,
+  `~/.claude.json`) and Claude Desktop, registers the `local-run` MCP tools in
+  both, and points Claude Code at the local model. Ollama speaks the Anthropic
+  Messages API natively at `/v1/messages`, so no proxy is needed:
+  `~/.claude/settings.json` gets `ANTHROPIC_BASE_URL`, a dummy
+  `ANTHROPIC_AUTH_TOKEN` and every model alias (`ANTHROPIC_MODEL`,
+  `ANTHROPIC_DEFAULT_OPUS/SONNET/HAIKU_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`,
+  subagent model) set to the local model - without those, Claude Code sends
+  `claude-*` names and Ollama answers `404 not_found`.
+- The endpoint is verified with a real Anthropic-style tool-calling request
+  using the same `anthropic-version` / `x-api-key` headers Claude Code sends,
+  and the missing-CLI case now installs Claude Code into `~/.local` on Linux
+  (no root) instead of just printing an npm command.
+- **Measured the real context requirements** instead of guessing: Claude
+  Code's baseline request is 11903 tokens and it refuses windows of 16384,
+  20000 and 24576 with `Prompt is too long` while 28000+ is accepted. The
+  config now always declares `CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768`, and the
+  Ollama context is raised to 16384 (32768 with 8 GB+ RAM) when `claude` is a
+  target, so the first prompt fits instead of being shifted straight out.
+- **The service tuning no longer lies.** `systemctl list-unit-files` prints a
+  header line, so the old prefix match never saw the system `ollama.service`
+  and the script "tuned" a user-space server that could not even bind the
+  port. The unit is now detected properly, sudo is checked before it is
+  needed (asking interactively when there is a terminal), the staged drop-in
+  is applied and then **verified** via `systemctl show -p Environment`; when a
+  password would be required, the exact commands are printed instead of a
+  false `OK`. A user-space restart that cannot free the port now reports
+  failure too, and the shell-profile autostart block is removed on machines
+  where systemd already manages Ollama.
 
 ### 2026-12-26 (models in the picker, agent acts alone, Ollama autostart)
 

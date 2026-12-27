@@ -98,8 +98,10 @@ CONFIG_DIR = os.path.join(HOME, ".config", "opencode")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "opencode.jsonc")
 PLUGIN_FILE = os.path.join(CONFIG_DIR, "plugin", "local-run.js")
 OLLAMA_URL = "http://127.0.0.1:11434"
+# Ollama's own default when nothing sets OLLAMA_CONTEXT_LENGTH.
+OLLAMA_DEFAULT_CONTEXT = 4096
 
-VERSION = "0.2.33"
+VERSION = "0.2.34"
 REPO = "UsualGothubGeek92735/opencode-local-setup"
 RELEASES_API = "https://api.github.com/repos/%s/releases/latest" % REPO
 RELEASES_PAGE = "https://github.com/%s/releases/latest" % REPO
@@ -826,6 +828,39 @@ def output_for(ctx, args):
     if getattr(args, "tiny_mode", False):
         return 1024
     return 2048 if ctx <= 4096 else 4096
+
+
+# Claude Code refuses to send anything at all unless its context window is
+# comfortably above its own prompt: measured on Claude Code 2.1.358, its
+# baseline request is ~12k tokens and windows of 16384/20000/24576 all fail
+# with "Prompt is too long" while 28000+ works.
+CLAUDE_CODE_WINDOW = 32768
+# The server must at least fit that first prompt, or Claude Code's system
+# prompt is shifted out from under the model immediately.
+CLAUDE_SERVER_MIN_CONTEXT = 16384
+
+
+def apply_claude_context(ctx, hw, args, targets):
+    """Grow ctx to what Claude Code needs; returns the context to use."""
+    if "claude" not in targets:
+        return ctx
+    # Big machines get the full window; small ones get just enough for Claude
+    # Code's first prompt, because the KV cache is what costs the RAM.
+    want = (CLAUDE_CODE_WINDOW if hw["total_mib"] >= 7000
+            else CLAUDE_SERVER_MIN_CONTEXT)
+    if ctx >= want:
+        return ctx
+    if getattr(args, "context", None):
+        warn("Claude Code needs %d tokens of context but --context %d was "
+             "requested; it may refuse to run." % (want, ctx))
+        return ctx
+    if hw["total_mib"] >= 3500:
+        info("Claude Code needs a %d-token window (its own prompt is ~12000 "
+             "tokens) - raising the context to %d." % (want, want))
+        return want
+    warn("Claude Code needs ~12000 tokens of context but this machine has "
+         "only %d MiB of RAM." % hw["total_mib"])
+    return ctx
 
 
 def recommend_context(total_mib, model_tag):
@@ -1586,6 +1621,76 @@ def wait_ollama(seconds=30):
     return False
 
 
+def serving_context():
+    """Context length the running server gives a loaded model (None if unknown)."""
+    try:
+        data = json.load(urllib.request.urlopen(OLLAMA_URL + "/api/ps", timeout=5))
+        for m in data.get("models", []):
+            ctx = m.get("context_length")
+            if ctx:
+                return int(ctx)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def systemd_unit_env(unit="ollama.service", user=False):
+    """Environment a systemd unit is configured with (empty when unknown)."""
+    cmd = ("systemctl --user show %s -p Environment --no-pager" if user
+           else "systemctl show %s -p Environment --no-pager") % unit
+    return (run(cmd).stdout or "").replace('"', "")
+
+
+def has_systemd_unit(unit="ollama.service", user=False):
+    """True when systemd knows the unit.
+
+    `systemctl list-unit-files` prints a `UNIT FILE` header line, so the output
+    has to be searched, not prefix-matched - otherwise a perfectly healthy
+    system service looks absent and the script pretends to tune a user-space
+    server that cannot even bind the port.
+    """
+    if IS_WINDOWS:
+        return False
+    cmd = ("systemctl --user list-unit-files %s --no-legend --no-pager" if user
+           else "systemctl list-unit-files %s --no-legend --no-pager") % unit
+    res = run(cmd)
+    return res.returncode == 0 and unit in (res.stdout or "")
+
+
+def sudo_available():
+    """Can we run sudo without being asked for a password right now?"""
+    if is_root():
+        return True
+    if IS_WINDOWS or not shutil.which("sudo"):
+        return False
+    return run("sudo -n true").returncode == 0
+
+
+def effective_context(fallback):
+    """Context the local server will really use, most trustworthy source first."""
+    ctx = serving_context()
+    if ctx:
+        return ctx
+    # systemd-managed server: only its own unit environment counts. The
+    # user-space env file is meaningless there and would report a context the
+    # running server never sees.
+    for user in (False, True):
+        if has_systemd_unit("ollama.service", user=user):
+            m = re.search(r"OLLAMA_CONTEXT_LENGTH=(\d+)",
+                          systemd_unit_env(user=user))
+            return int(m.group(1)) if m else OLLAMA_DEFAULT_CONTEXT
+    # No systemd: the wrapper + env file we wrote is what actually runs.
+    if os.path.exists(ollama_serve_wrapper()):
+        try:
+            m = re.search(r"OLLAMA_CONTEXT_LENGTH=(\d+)",
+                          read_file(ollama_env_file()))
+            if m:
+                return int(m.group(1))
+        except Exception:  # noqa: BLE001
+            pass
+    return fallback
+
+
 def ollama_env_file():
     return os.path.join(HOME, ".config", "opencode-local-setup", "ollama.env")
 
@@ -1670,7 +1775,20 @@ def start_ollama_tuned(args, env, ctx):
     # Match only a real `ollama serve` process - a loose -f pattern would also
     # kill any shell whose command line merely mentions those words.
     run(r"pkill -f '^(.*[/\\])?ollama serve( .*)?$'")
-    time.sleep(1)
+    # Wait for the port to actually free up. If it never does, another server
+    # (usually the system service, running as a different user) still owns it
+    # and our wrapper cannot bind - claiming success there would leave the
+    # tuning silently unapplied.
+    for _ in range(6):
+        if not ollama_up():
+            break
+        time.sleep(1)
+    else:
+        warn("An Ollama server we are not allowed to stop is still serving %s"
+             % OLLAMA_URL)
+        info("It is most likely the system service. Tune it once with sudo:")
+        info("   sudo systemctl edit ollama   (add OLLAMA_CONTEXT_LENGTH=%d)" % ctx)
+        return False
     subprocess.Popen('nohup "%s" >/dev/null 2>&1 &' % wrapper, shell=True,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if wait_ollama(30):
@@ -1840,7 +1958,15 @@ def configure_service(ctx, args):
         wait_ollama(30)
         return "windows"
 
-    user_unit = os.path.join(HOME, ".config/systemd/user/ollama.service")
+    user_unit = os.path.join(HOME, ".config", "systemd", "user", "ollama.service")
+    if not args.dry_run and not IS_WINDOWS and (
+            has_systemd_unit("ollama.service")
+            or has_systemd_unit("ollama.service", user=True)
+            or os.path.exists(user_unit)):
+        # systemd keeps Ollama alive on its own; drop the shell-profile block
+        # older versions of this script left behind on machines that have it.
+        if remove_ollama_autostart():
+            info("Removed the shell-profile autostart block - systemd manages Ollama.")
     if os.path.exists(user_unit):
         dropin = os.path.join(HOME, ".config/systemd/user/ollama.service.d")
         if args.dry_run:
@@ -1856,21 +1982,52 @@ def configure_service(ctx, args):
             return "user"
         warn("Could not restart the Ollama user service; using a user-space server.")
 
-    if run("systemctl list-unit-files ollama.service").stdout.strip().startswith("ollama.service"):
+    if has_systemd_unit("ollama.service"):
         if args.dry_run:
-            warn("Dry-run: would write system drop-in")
+            warn("Dry-run: would write /etc/systemd/system/ollama.service.d/10-tuning.conf")
             return "system"
+        stage = os.path.join(os.path.dirname(ollama_env_file()),
+                             "ollama-system-tuning.conf")
+        os.makedirs(os.path.dirname(stage), exist_ok=True)
+        with open(stage, "w", encoding="utf-8") as fh:
+            fh.write(body)
         sudo = "" if is_root() else "sudo "
+        if not sudo_available():
+            # sudo asks on the terminal, not on stdin, so a real user running
+            # this script interactively can still approve it here.
+            if sys.stdin.isatty() and sys.stdout.isatty():
+                info("Ollama runs as a system service - sudo is needed to tune it.")
+                run("sudo -v", capture=False, timeout=300)
+            if not sudo_available():
+                warn("The system Ollama service was NOT tuned (sudo needs a password here).")
+                info("Apply the tuning yourself with:")
+                info("   sudo mkdir -p /etc/systemd/system/ollama.service.d")
+                info("   sudo cp %s /etc/systemd/system/ollama.service.d/10-tuning.conf" % stage)
+                info("   sudo systemctl daemon-reload && sudo systemctl restart ollama")
+                info("Without it the server keeps its default %s-token context."
+                     % effective_context(OLLAMA_DEFAULT_CONTEXT))
+                return "system-needs-sudo"
         dropin = "/etc/systemd/system/ollama.service.d"
-        run("%smkdir -p %s" % (sudo, dropin))
-        subprocess.run("%stee %s/10-tuning.conf >/dev/null" % (sudo, dropin),
-                       shell=True, input=body, text=True)
-        run("%ssystemctl daemon-reload" % sudo)
-        run("%ssystemctl restart ollama" % sudo)
-        if wait_ollama(30):
-            ok("Tuned system service (context=%d, q8 KV cache, 1 slot)" % ctx)
-            return "system"
-        warn("Could not restart the Ollama system service; using a user-space server.")
+        failed = None
+        for cmd in ("mkdir -p %s" % dropin,
+                    "cp %s %s/10-tuning.conf" % (stage, dropin),
+                    "systemctl daemon-reload",
+                    "systemctl restart ollama"):
+            res = run(sudo + cmd, timeout=180)
+            if res.returncode != 0:
+                failed = "%s: %s" % (cmd, (res.stderr or res.stdout or "").strip()[:200])
+                break
+        if failed is None and wait_ollama(30):
+            # Trust nothing: ask the unit what it is really configured with.
+            if "OLLAMA_CONTEXT_LENGTH=%d" % ctx in systemd_unit_env():
+                ok("Tuned system service (context=%d, q8 KV cache, 1 slot)" % ctx)
+                return "system"
+            failed = "the restarted unit does not report OLLAMA_CONTEXT_LENGTH=%d" % ctx
+        warn("The system Ollama service was NOT tuned (%s)." % (failed or "restart failed"))
+        info("Apply the tuning yourself with:")
+        info("   sudo cp %s /etc/systemd/system/ollama.service.d/10-tuning.conf" % stage)
+        info("   sudo systemctl daemon-reload && sudo systemctl restart ollama")
+        return "system-needs-sudo"
 
     warn("No systemd Ollama service found; applying tuning to a user-space server.")
     if args.dry_run:
@@ -2767,6 +2924,23 @@ def claude_desktop_file():
     return os.path.join(HOME, ".config", "Claude", "claude_desktop_config.json")
 
 
+def claude_settings_file():
+    """Claude Code's user settings - its `env` block lives here."""
+    return os.path.join(HOME, ".claude", "settings.json")
+
+
+def claude_cli():
+    """Path to the Claude Code CLI, including a user-level npm install."""
+    found = shutil.which("claude")
+    if found:
+        return found
+    for name in ("claude", "claude.cmd", "claude.ps1"):
+        candidate = os.path.join(HOME, ".local", "bin", name)
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
 def windsurf_mcp_file():
     return os.path.join(HOME, ".codeium", "windsurf", "mcp_config.json")
 
@@ -2847,7 +3021,10 @@ APP_INSTALL = {
     "claude": {"url": "https://claude.com/claude-code",
                "windows": "npm install -g @anthropic-ai/claude-code",
                "darwin": "npm install -g @anthropic-ai/claude-code",
-               "linux": "npm install -g @anthropic-ai/claude-code"},
+               # /usr/local belongs to root on most Linux boxes, so install
+               # into the user's own prefix instead of failing with EACCES.
+               "linux": 'npm install -g --prefix "$HOME/.local" '
+                        "@anthropic-ai/claude-code"},
     "openclaw": {"url": "https://openclaw.ai",
                  "windows": "npm install -g openclaw",
                  "darwin": "npm install -g openclaw",
@@ -2888,6 +3065,29 @@ def install_app(app, args):
     warn("%s installer failed (exit %s)." % (app, res.returncode))
     if url:
         info("Download manually: %s" % url)
+    return False
+
+
+def offer_install(app, args, installed=None):
+    """Install a missing app when the user asked for it (or says yes).
+
+    `installed` lets the caller use a stricter check than app_installed() -
+    Claude Code's own config files exist as soon as this script has written
+    them, so "is the CLI really there" is the only honest test.
+    """
+    if (app_installed(app) if installed is None else installed) or args.dry_run:
+        return False
+    if not app_install_cmd(app):
+        return False
+    if args.yes:
+        return install_app(app, args)
+    try:
+        answer = input("Install %s? [y/N] " % app).strip().lower()
+    except EOFError:
+        answer = ""
+    if answer in ("y", "yes"):
+        return install_app(app, args)
+    info("Skipping the %s install - the configuration is written anyway." % app)
     return False
 
 
@@ -2960,7 +3160,8 @@ def app_installed(app):
         return os.path.isdir(os.path.join(HOME, ".gemini")) or bool(shutil.which("gemini"))
     if app == "claude":
         return (os.path.exists(os.path.join(HOME, ".claude.json"))
-                or bool(shutil.which("claude")))
+                or os.path.isdir(os.path.join(HOME, ".claude"))
+                or bool(claude_cli()))
     if app == "openclaw":
         return (os.path.isdir(os.path.join(HOME, ".openclaw"))
                 or bool(shutil.which("openclaw")))
@@ -3042,6 +3243,135 @@ def configure_mcp_app(label, path, args):
         data[key] = servers
     servers["local-run"] = _mcp_server_entry()
     _write_config_json(path, data, args, label)
+
+
+# ---------------------------------------------------------------------------
+# Claude Code: run on the local Ollama model (Ollama speaks the Anthropic
+# Messages API at /v1/messages, so no proxy is required)
+# ---------------------------------------------------------------------------
+
+def claude_base_url(backend):
+    """Claude Code posts to <base>/v1/messages (Anthropic Messages API)."""
+    base = ((backend or {}).get("url") or OLLAMA_URL).rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    return base
+
+
+def claude_env(backend, model, ctx):
+    """Env that makes Claude Code use the local model instead of Anthropic's.
+
+    Every model-alias override is set because Claude Code otherwise sends
+    `claude-*` names, which Ollama answers with 404 not_found."""
+    chosen = local_model_name(backend, model)
+    return {
+        "ANTHROPIC_BASE_URL": claude_base_url(backend),
+        "ANTHROPIC_AUTH_TOKEN": local_api_key(backend),
+        "ANTHROPIC_MODEL": chosen,
+        "ANTHROPIC_SMALL_FAST_MODEL": chosen,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": chosen,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": chosen,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": chosen,
+        "ANTHROPIC_SUBAGENT_MODEL": chosen,
+        # The local model id is not a `claude-*` name, so Claude Code would
+        # assume a 1M window and never compact. For an unrecognized id that
+        # does not start with `claude-` this variable applies on its own and
+        # makes it use our real window (Claude Code >= 2.1.324).
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(ctx),
+        # Keep Claude Code fully local: no update checks or telemetry.
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    }
+
+
+def verify_claude_endpoint(backend, model, args):
+    """Prove the Anthropic-style endpoint Claude Code will call really works."""
+    url = claude_base_url(backend) + "/v1/messages"
+    if args.dry_run:
+        warn("Dry-run: would test %s with a tiny Anthropic-style request" % url)
+        return False
+    if backend.get("kind") != "local" or backend["id"] != "ollama":
+        return False
+    body = {
+        "model": model,
+        "max_tokens": 64,
+        "system": "You are a connectivity test.",
+        "tools": [{"name": "run",
+                   "description": "Run a shell command on this computer.",
+                   "input_schema": {"type": "object",
+                                    "properties": {"cmd": {"type": "string"}},
+                                    "required": ["cmd"]}}],
+        "messages": [{"role": "user",
+                      "content": "Call the run tool with cmd 'uname -s'."}],
+        "stream": False,
+    }
+    try:
+        req = urllib.request.Request(
+            url, data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json",
+                     "anthropic-version": "2023-06-01"})
+        data = json.load(urllib.request.urlopen(req, timeout=300))
+        blocks = [c.get("type") for c in (data.get("content") or [])
+                  if isinstance(c, dict)]
+        if data.get("type") == "message" and blocks:
+            ok("Claude Code endpoint works: %s (%s)" % (url, ", ".join(blocks)))
+            return True
+        warn("Odd reply from %s: %s" % (url, str(data)[:200]))
+    except Exception as exc:  # noqa: BLE001 - report, never crash
+        warn("Claude Code could not reach %s: %s" % (url, exc))
+        info("It needs the local server running (check `ollama`).")
+    return False
+
+
+def configure_claude(backend, model, ctx, out_tokens, args):
+    """Point Claude Code at the local model through ~/.claude/settings.json."""
+    step(7, "Configuring Claude Code (local model)")
+    if backend.get("kind") != "local":
+        info("Cloud backend selected - Claude Code keeps its own Anthropic "
+             "connection.")
+        return False
+    path = claude_settings_file()
+    data = _load_config_json(path)
+    env = data.get("env")
+    if not isinstance(env, dict):
+        env = {}
+    data["env"] = env
+    # Claude Code compares its own ~12k-token prompt against this number before
+    # sending anything, and refuses below ~28000 - so always declare the full
+    # window, whatever the server is currently able to give.
+    serving = effective_context(ctx)
+    declared = CLAUDE_CODE_WINDOW
+    env.update(claude_env(backend, model, declared))
+    _write_config_json(path, data, args, "Claude Code")
+    chosen = local_model_name(backend, model)
+    info("Claude Code now runs on %s (%s) - no Anthropic login or API key."
+         % (backend["label"], chosen))
+    if claude_cli():
+        info("Start it with: claude   (a NEW session picks up the settings)")
+        info("First launch may ask about authentication once - pick the "
+             "API-key/token option.")
+    else:
+        info("Claude Code is not installed yet. Install it with:")
+        info("   %s" % (app_install_cmd("claude")
+                        or "npm install -g @anthropic-ai/claude-code"))
+        info("The settings are already written, so it will use the local "
+             "model right away.")
+    if backend["id"] != "ollama":
+        warn("%s does not serve the Anthropic /v1/messages API that Claude "
+             "Code calls." % backend["label"])
+        info("Only Ollama does - for other runtimes put a proxy (e.g. "
+             "LiteLLM) in front of it.")
+    if serving < CLAUDE_SERVER_MIN_CONTEXT:
+        warn("Ollama gives only %d tokens of context, but Claude Code's own "
+             "prompt is ~12000 tokens - it would lose its instructions "
+             "immediately." % serving)
+        info("Fix it for good: re-run this script (it needs sudo once) or set "
+             "OLLAMA_CONTEXT_LENGTH=%d on the Ollama service."
+             % CLAUDE_SERVER_MIN_CONTEXT)
+    elif serving < CLAUDE_CODE_WINDOW:
+        info("Server context is %d tokens while Claude Code is told %d: short "
+             "tasks work, long conversations drop their early context."
+             % (serving, declared))
+    return verify_claude_endpoint(backend, model, args)
 
 
 def configure_zed(backend, model, ctx, out_tokens, args):
@@ -4855,11 +5185,19 @@ def main():
             warn("Load that model in %s, or pass --model with a loaded name."
                  % backend["label"])
 
+    # Claude Code's own prompt (system prompt + tools) is ~12k tokens, so a
+    # smaller context makes it refuse to send anything at all.
+    targets = resolve_targets(args, installed_apps)
+
     service = None
     if backend["id"] == "ollama":
         if args.quick:
             info("Quick mode: skipping Ollama service tuning.")
         else:
+            new_ctx = apply_claude_context(ctx, hw, args, targets)
+            if new_ctx != ctx:
+                ctx = new_ctx
+                out_tokens = output_for(ctx, args)
             service = configure_service(ctx, args)
             if not args.dry_run:
                 wait_ollama(30)
@@ -4875,7 +5213,8 @@ def main():
                 found, _res = find_working_model(model, hw["total_mib"], args)
                 if found:
                     model = found
-                    ctx = context_for(hw, model, args)
+                    ctx = apply_claude_context(
+                        context_for(hw, model, args), hw, args, targets)
                     out_tokens = output_for(ctx, args)
             res = tool_test(model, timeout=300 if IS_WINDOWS else 3600)
             if not res.get("ok"):
@@ -4884,7 +5223,9 @@ def main():
                 if found:
                     model = found
                     res = res2
-                    ctx = context_for(hw, model, args)
+                    new_ctx = apply_claude_context(
+                        context_for(hw, model, args), hw, args, targets)
+                    ctx = new_ctx
                     out_tokens = output_for(ctx, args)
                     service = configure_service(ctx, args)
             report_tool_test(res)
@@ -4894,7 +5235,6 @@ def main():
                 warn("%s: %s" % (model, res.get("error")))
             report_tool_test(res)
 
-    targets = resolve_targets(args, installed_apps)
     journal = dict(resume or {})
     journal.update({
         "backend": backend["id"], "model": model,
@@ -4920,12 +5260,14 @@ def main():
             configure_mcp_app("Custom app", target.split(":", 1)[1], args)
         elif target in MCP_APP_PATHS:
             label, path_fn = MCP_APP_PATHS[target]
+            if target == "claude":
+                # The "extension" that lets Claude Code run on the local model
+                # is useless without Claude Code itself.
+                offer_install("claude", args, installed=bool(claude_cli()))
             configure_mcp_app(label, path_fn(), args)
             if target == "claude":
                 configure_mcp_app("Claude Desktop", claude_desktop_file(), args)
-                info("Claude keeps its own hosted model - local-run only adds "
-                     "computer tools. To use Ollama as the model you need an "
-                     "Anthropic-compatible proxy (e.g. LiteLLM) + ANTHROPIC_BASE_URL.")
+                configure_claude(backend, model, ctx, out_tokens, args)
         elif target == "deepseek":
             step(7, "DeepSeek")
             info("DeepSeek apps use their own cloud service; nothing local to point at Ollama.")
