@@ -320,7 +320,10 @@ this machine's CPU/GPU.
   model this run picked.
 - A `run` plugin for OpenCode 1.x at `~/.config/opencode/plugin/local-run.js`
   and for OpenCode 2.x at `~/.config/opencode/plugins/local-run/index.js`, giving
-  small local models a reliable shell-command tool outside Code Mode.
+  small local models a reliable shell-command tool outside Code Mode. It also
+  starts a loopback tool-call guard on the port just below the local API
+  (e.g. `11433` for Ollama's `11434`); OpenCode's provider points at that guard
+  so raw JSON tool calls from 1.5B models execute instead of printing as text.
 - Broad `permissions` (`*:*:allow`, including `external_directory`) so the
   agent runs commands and edits files on its own instead of pasting code and
   asking you to run it. Only catastrophic commands (root wipe / fork bomb) are
@@ -517,6 +520,24 @@ provide the same macOS/Windows runner labels as GitHub-hosted runners.
 See [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
 ## Updates
+
+### 2026-12-28 (no more raw JSON tool-call garbage in OpenCode)
+
+- **Fixed the "AI printed out JSON garbage" problem on small local models.**
+  Models such as `qwen2.5:1.5b` and `qwen2.5-coder:1.5b` sometimes answer a
+  tool request with literal text like `{"name": "run", "arguments": {...}}`
+  (or a ```` ```json ```` fence) instead of a real tool call. Ollama passed
+  that text straight through and OpenCode printed it in the chat instead of
+  running the command.
+- The local-run plugin now starts a small loopback guard in front of the
+  local API (OpenAI `/chat/completions` and Anthropic `/messages`, streaming
+  and non-streaming). It converts those replies into genuine tool calls,
+  repairs the malformed argument objects these models emit, strips leftover
+  tool-shaped JSON, and streams ordinary replies through untouched. Plain
+  prose and legitimate JSON answers are not modified.
+- The local agent prompt now explicitly forbids printing raw JSON tool calls
+  and tells the model to stop after reporting a tool's result instead of
+  repeating the same call.
 
 ### 2026-12-27 (Windows Defender false positive fixed)
 

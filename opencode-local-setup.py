@@ -91,6 +91,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from urllib.parse import urlparse
 
 IS_WINDOWS = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
@@ -102,7 +103,7 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 # Ollama's own default when nothing sets OLLAMA_CONTEXT_LENGTH.
 OLLAMA_DEFAULT_CONTEXT = 4096
 
-VERSION = "0.2.36"
+VERSION = "0.2.37"
 REPO = "UsualGothubGeek92735/opencode-local-setup"
 RELEASES_API = "https://api.github.com/repos/%s/releases/latest" % REPO
 RELEASES_PAGE = "https://github.com/%s/releases/latest" % REPO
@@ -1068,6 +1069,32 @@ def openai_headers(backend):
     return {}
 
 
+def guard_upstream(backend):
+    """Base URL of the real local runtime (without the /v1 suffix)."""
+    return (backend.get("url") or OLLAMA_URL).rstrip("/")
+
+
+def guard_port(backend):
+    """Loopback port for the in-process raw-JSON tool-call guard."""
+    upstream = guard_upstream(backend)
+    try:
+        port = urlparse(upstream).port or 11434
+    except Exception:  # noqa: BLE001
+        port = 11434
+    used = set()
+    for cfg in LOCAL_BACKENDS.values():
+        try:
+            p = urlparse(cfg.get("url") or "").port
+        except Exception:  # noqa: BLE001
+            p = None
+        if p:
+            used.add(p)
+    for cand in (port - 1, port + 1, port + 2, port + 3):
+        if cand > 1024 and cand not in used:
+            return cand
+    return 11433
+
+
 def backend_url(backend, path):
     base = (backend.get("url") or "").rstrip("/")
     return base + path
@@ -1320,7 +1347,7 @@ def provider_config(backend, model, ctx, out_tokens):
             "models": {model: {"name": model, "tool_call": True,
                                "limit": {"context": ctx, "output": out_tokens}}},
         }
-    options = {"baseURL": backend_url(backend, "/v1")}
+    options = {"baseURL": "http://127.0.0.1:%d/v1" % guard_port(backend)}
     if backend["id"] == "ollama":
         options.update({"headerTimeout": 14400000, "chunkTimeout": 14400000,
                         "timeout": 14400000})
@@ -2211,6 +2238,398 @@ if (!isV2) {
 export default pluginExport
 '''
 
+TOOL_GUARD_TEMPLATE = r'''
+// --- Tool-call guard -------------------------------------------------------
+// Small local models (qwen2.5:1.5b, qwen2.5-coder:1.5b) sometimes answer a
+// tool request with raw JSON like {"name": "run", "arguments": {...}} instead
+// of a real tool_call/tool_use block. Ollama passes that through as plain
+// assistant text, so OpenCode prints the JSON instead of running the command.
+// This in-process loopback guard sits in front of the local API and rewrites
+// those replies into genuine tool calls for both OpenAI (/chat/completions)
+// and Anthropic (/messages) traffic. Plain prose streams through untouched.
+const GUARD_PORT = __GUARD_PORT__
+const GUARD_UPSTREAM = "__GUARD_UPSTREAM__"
+
+function guardLooksLikeToolJson(text) {
+  const s = String(text || "").trimStart()
+  return /^\{/.test(s) || /^\[/.test(s)
+    || /^<tool_call\b/i.test(s)
+    || /^```(?:json)?\s*[\[{]/i.test(s)
+}
+
+function guardParseLoose(raw) {
+  let s = String(raw || "").trim()
+  s = s.replace(/^<tool_call>/i, "").replace(/<\/tool_call>$/i, "")
+  s = s.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "")
+  // Some 1.5B models quote the arguments JSON with single quotes.
+  s = s.replace(/"arguments"\s*:\s*'([^']*)'/,
+                (_, inner) => '"arguments": ' + JSON.stringify(inner))
+  // Unwrap a JSON string nested inside the "arguments" value.
+  const am = s.match(/"arguments"\s*:\s*"((?:[^"\\]|\\.)*)"/)
+  if (am) {
+    try {
+      let inner = JSON.parse('"' + am[1].replace(/\\+$/, "") + '"')
+      if (inner.trim().startsWith("{") && !inner.trim().endsWith("}")) inner += "}"
+      const obj = JSON.parse(inner)
+      s = s.slice(0, am.index) + '"arguments": ' + JSON.stringify(obj)
+        + s.slice(am.index + am[0].length)
+    } catch {}
+  }
+  try { return JSON.parse(s) } catch {}
+  const start = s.indexOf("{"), end = s.lastIndexOf("}")
+  if (start >= 0 && end > start) {
+    try { return JSON.parse(s.slice(start, end + 1)) } catch {}
+  }
+  // Truncated / malformed JSON: rescue name + string arguments.
+  const unesc = s.replace(/\\"/g, '"')
+  const nm = unesc.match(/"name"\s*:\s*"([^"]+)"/)
+  if (!nm) return null
+  const args = {}
+  const argRe = /"([a-zA-Z_][a-zA-Z0-9_]*)"\s*:\s*"((?:[^"\\]|\\.)*)"/g
+  let m
+  while ((m = argRe.exec(unesc)) !== null) {
+    if (!["name","type","description","arguments"].includes(m[1])) args[m[1]] = m[2]
+  }
+  return { name: nm[1], arguments: args }
+}
+
+function guardInferTool(args, allowed) {
+  const keys = Object.keys(args || {})
+  if (!keys.length) return null
+  if (keys.includes("cmd") && allowed && allowed.has("run")) return "run"
+  if (keys.includes("code") && allowed && allowed.has("execute")) return "execute"
+  if (keys.includes("path") && allowed && allowed.has("read")) return "read"
+  if (keys.includes("pattern") && allowed && allowed.has("grep")) return "grep"
+  return null
+}
+
+function guardExtract(text, allowed) {
+  if (typeof text !== "string" || !guardLooksLikeToolJson(text)) return { text, calls: [] }
+  const calls = []
+  const seen = new Set()
+  let clean = text
+  const candidates = []
+  const tagRe = /<tool_call>([\s\S]*?)<\/tool_call>/gi
+  let m
+  while ((m = tagRe.exec(clean)) !== null) candidates.push({ raw: m[1], full: m[0] })
+  const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi
+  while ((m = fenceRe.exec(clean)) !== null) candidates.push({ raw: m[1], full: m[0] })
+  candidates.push({ raw: clean.trim(), full: clean.trim() })
+
+  for (const c of candidates) {
+    let objs = []
+    const parsed = guardParseLoose(c.raw)
+    if (parsed !== null) {
+      objs = Array.isArray(parsed) ? parsed : [parsed]
+    } else {
+      const objRe = /\{[^{}]*"name"\s*:\s*"[^"]+"[^{}]*"arguments"\s*:\s*\{[\s\S]*?\}\s*\}/g
+      let om
+      while ((om = objRe.exec(c.raw)) !== null) {
+        try { objs.push(JSON.parse(om[0])) } catch {}
+      }
+    }
+    let hit = false
+    for (const rawIt of objs) {
+      if (!rawIt || typeof rawIt !== "object") continue
+      let it = rawIt
+      if (typeof it.name !== "string") {
+        const inferred = guardInferTool(it, allowed)
+        if (!inferred) continue
+        it = { name: inferred, arguments: it }
+      }
+      // Tool-shaped JSON is never useful as prose, even if the tool does not
+      // exist; strip it instead of letting the model print raw JSON garbage.
+      hit = true
+      if (allowed && allowed.size && !allowed.has(it.name)) continue
+      let args = it.arguments
+      if (typeof args === "string") {
+        try { args = JSON.parse(args) } catch { args = {} }
+      }
+      if (!args || typeof args !== "object" || Array.isArray(args)) args = {}
+      // Some 1.5B models echo the parameter schema instead of the value.
+      for (const [k, v] of Object.entries(args)) {
+        if (v && typeof v === "object" && typeof v.value === "string") args[k] = v.value
+        else if (v && typeof v === "object" && typeof v.default === "string") args[k] = v.default
+      }
+      const key = it.name + ":" + JSON.stringify(args)
+      if (!seen.has(key)) {
+        seen.add(key)
+        calls.push({
+          id: "call_" + crypto.randomBytes(8).toString("hex"),
+          type: "function",
+          function: { name: it.name, arguments: JSON.stringify(args) },
+        })
+      }
+    }
+    if (hit) clean = clean.replace(c.full, "")
+  }
+  return { text: clean.trim(), calls }
+}
+
+function guardAllowed(body, api) {
+  const s = new Set()
+  const tools = body && body.tools
+  if (!Array.isArray(tools)) return s
+  for (const t of tools) {
+    const n = api === "anthropic" ? t && t.name
+      : t && ((t.function && t.function.name) || t.name)
+    if (n) s.add(n)
+  }
+  return s
+}
+
+function guardOpenAI(buf, allowed, stream) {
+  const raw = buf.toString("utf8")
+  if (!stream) {
+    let body
+    try { body = JSON.parse(raw) } catch { return buf }
+    let changed = false
+    for (const ch of body.choices || []) {
+      const msg = ch.message || {}
+      if (typeof msg.content !== "string" || !msg.content.trim()) continue
+      const { text, calls } = guardExtract(msg.content, allowed)
+      if (!calls.length && text === msg.content) continue
+      changed = true
+      if (calls.length) msg.tool_calls = (msg.tool_calls || []).concat(calls)
+      msg.content = text || null
+      if (calls.length && ch.finish_reason === "stop") ch.finish_reason = "tool_calls"
+    }
+    return changed ? Buffer.from(JSON.stringify(body)) : buf
+  }
+
+  const contentByChoice = new Map()
+  let usageLine = null
+  let nativeTools = false
+  let base = { id: "chatcmpl-guard", object: "chat.completion.chunk" }
+  for (const line of raw.split("\n")) {
+    if (!line.startsWith("data: ")) continue
+    const payload = line.slice(6).trim()
+    if (payload === "[DONE]") continue
+    let d
+    try { d = JSON.parse(payload) } catch { continue }
+    base = { id: d.id || base.id, object: d.object || base.object,
+      created: d.created !== undefined ? d.created : base.created,
+      model: d.model !== undefined ? d.model : base.model,
+      system_fingerprint: d.system_fingerprint !== undefined
+        ? d.system_fingerprint : base.system_fingerprint }
+    if (d.usage && (!d.choices || !d.choices.length)) { usageLine = d; continue }
+    for (const ch of d.choices || []) {
+      const idx = ch.index || 0
+      const delta = ch.delta || {}
+      if (delta.content) contentByChoice.set(idx, (contentByChoice.get(idx) || "") + delta.content)
+      if (delta.tool_calls) nativeTools = true
+    }
+  }
+  if (nativeTools) return buf
+
+  const fixed = []
+  let changed = false
+  for (const [idx, text] of contentByChoice.entries()) {
+    const { text: clean, calls } = guardExtract(text, allowed)
+    if (!calls.length && clean === text) continue
+    changed = true
+    if (clean) fixed.push({ ...base,
+      choices: [{ index: idx, delta: { content: clean }, finish_reason: null }] })
+    if (calls.length) {
+      fixed.push({ ...base,
+        choices: [{ index: idx, delta: { tool_calls: calls.map((c, i) => ({
+          index: i, id: c.id, type: "function", function: c.function })) }, finish_reason: null }] })
+      fixed.push({ ...base,
+        choices: [{ index: idx, delta: {}, finish_reason: "tool_calls" }] })
+    } else {
+      fixed.push({ ...base,
+        choices: [{ index: idx, delta: {}, finish_reason: "stop" }] })
+    }
+  }
+  if (!changed) return buf
+  if (usageLine) fixed.push(usageLine)
+  return Buffer.from(fixed.map(d => "data: " + JSON.stringify(d)).join("\n\n") + "\n\ndata: [DONE]\n\n")
+}
+
+function guardAnthropic(buf, allowed, stream) {
+  const raw = buf.toString("utf8")
+  if (!stream) {
+    let body
+    try { body = JSON.parse(raw) } catch { return buf }
+    let changed = false
+    const content = []
+    for (const block of body.content || []) {
+      if (block.type !== "text" || typeof block.text !== "string") {
+        content.push(block)
+        continue
+      }
+      const { text, calls } = guardExtract(block.text, allowed)
+      if (!calls.length && text === block.text) { content.push(block); continue }
+      changed = true
+      if (text) content.push({ type: "text", text })
+      for (const c of calls) {
+        content.push({ type: "tool_use", id: "toolu_" + crypto.randomBytes(8).toString("hex"),
+          name: c.function.name, input: JSON.parse(c.function.arguments) })
+      }
+      if (calls.length) body.stop_reason = "tool_use"
+    }
+    if (!changed) return buf
+    body.content = content
+    return Buffer.from(JSON.stringify(body))
+  }
+  const blocks = new Map()
+  let nativeTools = false
+  for (const line of raw.split("\n")) {
+    if (!line.startsWith("data: ")) continue
+    let d
+    try { d = JSON.parse(line.slice(6).trim()) } catch { continue }
+    if (d.type === "content_block_start" && d.content_block
+        && d.content_block.type === "tool_use") nativeTools = true
+    if (d.type === "content_block_delta" && d.delta && d.delta.type === "text_delta") {
+      blocks.set(d.index, (blocks.get(d.index) || "") + d.delta.text)
+    }
+  }
+  if (nativeTools) return buf
+  let changed = false
+  for (const text of blocks.values()) {
+    const r = guardExtract(text, allowed)
+    if (r.calls.length || r.text !== text) { changed = true; break }
+  }
+  if (!changed) return buf
+  const events = []
+  for (const [idx, text] of blocks.entries()) {
+    const { text: clean, calls } = guardExtract(text, allowed)
+    if (!calls.length) {
+      if (clean) events.push({ type: "content_block_delta", index: idx,
+        delta: { type: "text_delta", text: clean } })
+      continue
+    }
+    if (clean) events.push({ type: "content_block_delta", index: idx,
+      delta: { type: "text_delta", text: clean } })
+    for (const c of calls) {
+      const bi = events.length + 1
+      events.push({ type: "content_block_start", index: bi,
+        content_block: { type: "tool_use",
+          id: "toolu_" + crypto.randomBytes(8).toString("hex"),
+          name: c.function.name, input: {} } })
+      events.push({ type: "content_block_delta", index: bi,
+        delta: { type: "input_json_delta", partial_json: c.function.arguments } })
+      events.push({ type: "content_block_stop", index: bi })
+    }
+  }
+  const anyCalls = events.some(e => e.type === "content_block_start"
+    && e.content_block && e.content_block.type === "tool_use")
+  events.push({ type: "message_delta",
+    delta: { stop_reason: anyCalls ? "tool_use" : "end_turn", stop_sequence: null },
+    usage: { output_tokens: 0 } })
+  events.push({ type: "message_stop" })
+  return Buffer.from(events.map(e => "event: " + e.type + "\ndata: "
+    + JSON.stringify(e)).join("\n\n") + "\n\n")
+}
+
+// Stream chunks through immediately unless the reply begins like a raw JSON
+// tool call; in that case buffer just that reply and rewrite it at stream end.
+function guardPipe(ur, res, allowed, rewrite, isAnthropic) {
+  const chunks = []
+  let hold = false
+  let lineBuf = ""
+  const textByChoice = new Map()
+  ur.on("data", (c) => {
+    chunks.push(c)
+    if (hold) return
+    lineBuf += c.toString("utf8")
+    let cut
+    while ((cut = lineBuf.indexOf("\n")) >= 0) {
+      const line = lineBuf.slice(0, cut).trim()
+      lineBuf = lineBuf.slice(cut + 1)
+      if (!line.startsWith("data: ")) continue
+      const payload = line.slice(6).trim()
+      if (!payload || payload === "[DONE]") continue
+      let d
+      try { d = JSON.parse(payload) } catch { continue }
+      if (isAnthropic) {
+        if (d.type === "content_block_delta" && d.delta
+            && d.delta.type === "text_delta") {
+          const idx = d.index || 0
+          const next = (textByChoice.get(idx) || "") + (d.delta.text || "")
+          textByChoice.set(idx, next)
+          if (guardLooksLikeToolJson(next)) hold = true
+        }
+      } else {
+        for (const ch of d.choices || []) {
+          const delta = ch.delta || {}
+          if (delta.content) {
+            const idx = ch.index || 0
+            const next = (textByChoice.get(idx) || "") + delta.content
+            textByChoice.set(idx, next)
+            if (guardLooksLikeToolJson(next)) hold = true
+          }
+        }
+      }
+    }
+    if (!hold) res.write(c)
+  })
+  ur.on("end", () => {
+    const buf = Buffer.concat(chunks)
+    res.end(hold ? rewrite(buf, allowed, true) : buf)
+  })
+}
+
+function startToolGuard() {
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on("data", c => chunks.push(c))
+    req.on("end", () => {
+      const body = Buffer.concat(chunks)
+      const url = req.url || "/"
+      const isOpenAI = /\/chat\/completions/.test(url)
+      const isAnthropic = /\/messages/.test(url)
+      let allowed = new Set(), stream = false
+      if ((isOpenAI || isAnthropic) && req.method === "POST") {
+        try {
+          const parsed = JSON.parse(body.toString("utf8"))
+          allowed = guardAllowed(parsed, isAnthropic ? "anthropic" : "openai")
+          stream = parsed.stream === true
+        } catch {}
+      }
+      const target = GUARD_UPSTREAM + url
+      const headers = { ...req.headers }
+      try { headers.host = new URL(GUARD_UPSTREAM).host } catch {}
+      delete headers["content-length"]
+      const up = http.request(target, { method: req.method, headers }, (ur) => {
+        if (req.method !== "POST" || (!isOpenAI && !isAnthropic)) {
+          res.writeHead(ur.statusCode || 200, ur.headers)
+          ur.pipe(res)
+          return
+        }
+        const h = { ...ur.headers }
+        delete h["content-length"]
+        delete h["transfer-encoding"]
+        res.writeHead(ur.statusCode || 200, h)
+        if (stream) {
+          guardPipe(ur, res, allowed,
+            isOpenAI ? guardOpenAI : guardAnthropic, isAnthropic)
+        } else {
+          const out = []
+          ur.on("data", c => out.push(c))
+          ur.on("end", () => {
+            const buf = Buffer.concat(out)
+            res.end(isOpenAI ? guardOpenAI(buf, allowed, false)
+              : guardAnthropic(buf, allowed, false))
+          })
+        }
+      })
+      up.on("error", (e) => {
+        if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" })
+        res.end("tool guard: " + e.message)
+      })
+      if (req.method !== "GET" && req.method !== "HEAD") up.write(body)
+      up.end()
+    })
+  })
+  server.on("error", (e) => {
+    if (e.code !== "EADDRINUSE") console.error("[local-run] tool guard:", e.message)
+  })
+  server.listen(GUARD_PORT, "127.0.0.1")
+  return server
+}
+'''
+
 LOCAL_PROMPT_POSIX = (
     "You are a local on-device agent controlling the user's computer. You must act by "
     "calling the run tool with one field cmd containing a full bash command. Never claim "
@@ -2219,7 +2638,9 @@ LOCAL_PROMPT_POSIX = (
     "program -> run cmd \"PROGRAM\"; install packages -> run cmd \"sudo apt-get install -y PKG\"; "
     "write a disk image -> run cmd \"sudo dd if=IMAGE of=/dev/sdX bs=4M status=progress\". "
     "Do one command per call, read the output, then decide the next step. Keep answers short. "
-    "You are fully local; no cloud model is involved."
+    "You are fully local; no cloud model is involved. Never print raw JSON "
+    "tool calls like {\"name\": ..., \"arguments\": ...} as text; emit a real "
+    "tool call instead. After a tool returns an answer, reply with that answer and stop; never repeat the same tool call."
 )
 
 LOCAL_PROMPT_WINDOWS = (
@@ -2229,7 +2650,9 @@ LOCAL_PROMPT_WINDOWS = (
     "read -> run cmd \"Get-Content FILE\"; write -> run cmd \"Set-Content -Path FILE -Value 'TEXT'\"; "
     "run a program -> run cmd \"./PROGRAM.exe\"; install packages -> run cmd \"winget install PKG\". "
     "Do one command per call, read the output, then decide the next step. Keep answers short. "
-    "You are fully local; no cloud model is involved."
+    "You are fully local; no cloud model is involved. Never print raw JSON "
+    "tool calls like {\"name\": ..., \"arguments\": ...} as text; emit a real "
+    "tool call instead. After a tool returns an answer, reply with that answer and stop; never repeat the same tool call."
 )
 
 LOCAL_PROMPT = LOCAL_PROMPT_WINDOWS if IS_WINDOWS else LOCAL_PROMPT_POSIX
@@ -2264,12 +2687,20 @@ def plugin_v2_file(cfg_dir=None):
     return os.path.join(cfg_dir or CONFIG_DIR, "plugins", "local-run", "index.js")
 
 
-def write_plugin(path=None):
+def write_plugin(path=None, backend=None):
     target = path or PLUGIN_FILE
     tool_path = choose_tool_path()
     js = (PLUGIN_TEMPLATE
           .replace("__TOOL_URL__", _file_url(tool_path))
           .replace("__LOCAL_PROMPT__", LOCAL_PROMPT.replace('"', '\\"')))
+    js = js.replace('import { exec } from "node:child_process"',
+                    'import { exec } from "node:child_process"\n'
+                    'import http from "node:http"\n'
+                    'import crypto from "node:crypto"', 1)
+    guard = (TOOL_GUARD_TEMPLATE
+             .replace("__GUARD_PORT__", str(guard_port(backend)))
+             .replace("__GUARD_UPSTREAM__", guard_upstream(backend)))
+    js = js + "\n" + guard + "\nstartToolGuard()\n"
     os.makedirs(os.path.dirname(target), exist_ok=True)
     with open(target, "w", newline="\n", encoding="utf-8") as fh:
         fh.write(js)
@@ -2425,9 +2856,9 @@ def configure_opencode(backend, model, ctx, out_tokens, args):
         if local:
             # OpenCode 1.x reads plugin/ (singular); 2.x reads plugins/<name>/.
             PLUGIN_FILE = plugin_file
-            write_plugin()
+            write_plugin(backend=backend)
             v2_file = plugin_v2_file(cfg_dir)
-            write_plugin(v2_file)
+            write_plugin(v2_file, backend=backend)
             ok("Wrote run plugin -> %s (and %s)" % (plugin_file, v2_file))
         with open(cfg_file, "w", encoding="utf-8") as fh:
             json.dump(merged, fh, indent=2)
