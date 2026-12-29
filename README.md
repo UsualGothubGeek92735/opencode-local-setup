@@ -521,6 +521,24 @@ See [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
 ## Updates
 
+### 2026-12-28 (stricter autonomous execution guard)
+
+- **No pasteable commands escape to the final answer.** The guard now buffers
+  each local reply before rewriting, scans every line for command-like text
+  (including `cmd: "..."`, `run "..."`, `$ ...`, backticked commands and fenced
+  Python/JS/bash scripts), and turns the first safe command into a real `run`
+  tool call. Native tool calls are sanitized too: unnecessary `sudo` on
+  read-only and user-owned file commands is removed, and `run cmd "..."` /
+  JSON-escaped arguments are unwrapped.
+- **No runaway generations or leaked upstream requests.** Generation length is
+  capped at 2048 tokens so a small model that never emits EOS cannot spin for
+  hours, and disconnecting from OpenCode now cancels the upstream Ollama
+  generation.
+- Rejects destructive prose-derived commands (`rm -rf /`, `mkfs`, `dd if=`),
+  strips hallucinated `<tool_response>` / `exit=N` logs, duplicate lines and
+  raw JSON escapes, and remembers already-attempted commands to avoid retry
+  loops.
+
 ### 2026-12-28 (the AI now acts instead of giving steps to paste; self-healing self-test)
 
 - **Fixed "it just gives me the steps and code to paste".** The local-run

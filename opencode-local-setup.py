@@ -2532,10 +2532,11 @@ const GUARD_PORT = __GUARD_PORT__
 const GUARD_UPSTREAM = "__GUARD_UPSTREAM__"
 
 function guardLooksLikeToolJson(text) {
-  const s = String(text || "").trimStart()
-  return /^\{/.test(s) || /^\[/.test(s)
-    || /^<tool_call\b/i.test(s)
-    || /^```(?:json)?\s*[\[{]/i.test(s)
+  const s = String(text || "")
+  return /^\{/.test(s.trimStart()) || /^\[/.test(s.trimStart())
+    || /<tool_call\b/i.test(s)
+    || /```(?:json)?\s*[\[{]/i.test(s)
+    || /\{\s*"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:/i.test(s)
 }
 
 function guardParseLoose(raw) {
@@ -2627,6 +2628,9 @@ function guardExtract(text, allowed) {
         try { args = JSON.parse(args) } catch { args = {} }
       }
       if (!args || typeof args !== "object" || Array.isArray(args)) args = {}
+      if (it.name === "run" && typeof args.cmd === "string") {
+        args.cmd = guardSanitizeCmd(args.cmd)
+      }
       // Some 1.5B models echo the parameter schema instead of the value.
       for (const [k, v] of Object.entries(args)) {
         if (v && typeof v === "object" && typeof v.value === "string") args[k] = v.value
@@ -2644,7 +2648,7 @@ function guardExtract(text, allowed) {
     }
     if (hit) clean = clean.replace(c.full, "")
   }
-  return { text: clean.trim(), calls }
+  return { text: calls.length ? "" : clean.trim(), calls }
 }
 
 function guardAllowed(body, api) {
@@ -2659,6 +2663,18 @@ function guardAllowed(body, api) {
   return s
 }
 
+function guardSanitizeToolArgs(name, argsObj) {
+  if (name !== "run" || !argsObj || typeof argsObj !== "object") return argsObj
+  if (typeof argsObj.cmd === "string") {
+    return { ...argsObj, cmd: guardSanitizeCmd(argsObj.cmd) }
+  }
+  return argsObj
+}
+
+function guardSSE(events) {
+  return Buffer.from(events.map(d => "data: " + JSON.stringify(d)).join("\n\n") + "\n\ndata: [DONE]\n\n")
+}
+
 function guardOpenAI(buf, allowed, stream, actionTurn, executed) {
   const raw = buf.toString("utf8")
   if (!stream) {
@@ -2667,6 +2683,14 @@ function guardOpenAI(buf, allowed, stream, actionTurn, executed) {
     let changed = false
     for (const ch of body.choices || []) {
       const msg = ch.message || {}
+      for (const tc of msg.tool_calls || []) {
+        const fn = tc.function || {}
+        let args
+        try { args = JSON.parse(fn.arguments || "{}") } catch { continue }
+        const clean = guardSanitizeToolArgs(fn.name, args)
+        const s = JSON.stringify(clean)
+        if (s !== fn.arguments) { fn.arguments = s; changed = true }
+      }
       if (typeof msg.content !== "string" || !msg.content.trim()) continue
       const { text, calls } = guardRewriteText(msg.content, allowed, actionTurn, executed)
       if (!calls.length && text === msg.content) continue
@@ -2679,8 +2703,8 @@ function guardOpenAI(buf, allowed, stream, actionTurn, executed) {
   }
 
   const contentByChoice = new Map()
+  const nativeCalls = new Map()
   let usageLine = null
-  let nativeTools = false
   let base = { id: "chatcmpl-guard", object: "chat.completion.chunk" }
   for (const line of raw.split("\n")) {
     if (!line.startsWith("data: ")) continue
@@ -2698,10 +2722,37 @@ function guardOpenAI(buf, allowed, stream, actionTurn, executed) {
       const idx = ch.index || 0
       const delta = ch.delta || {}
       if (delta.content) contentByChoice.set(idx, (contentByChoice.get(idx) || "") + delta.content)
-      if (delta.tool_calls) nativeTools = true
+      for (const t of delta.tool_calls || []) {
+        const ti = t.index || 0
+        const cur = nativeCalls.get(ti) || { id: "", type: "function",
+          function: { name: "", arguments: "" } }
+        if (t.id) cur.id = t.id
+        if (t.type) cur.type = t.type
+        if (t.function && t.function.name) cur.function.name += t.function.name
+        if (t.function && t.function.arguments) cur.function.arguments += t.function.arguments
+        nativeCalls.set(ti, cur)
+      }
     }
   }
-  if (nativeTools) return buf
+  if (nativeCalls.size) {
+    const fixed = []
+    let changed = false
+    for (const [ti, c] of nativeCalls.entries()) {
+      let args
+      try { args = JSON.parse(c.function.arguments || "{}") } catch { return buf }
+      const clean = guardSanitizeToolArgs(c.function.name, args)
+      const s = JSON.stringify(clean)
+      if (s !== c.function.arguments) changed = true
+      fixed.push({ index: ti, id: c.id, type: "function",
+        function: { name: c.function.name, arguments: s } })
+    }
+    if (!changed) return buf
+    const out = [{ ...base,
+      choices: [{ index: 0, delta: { tool_calls: fixed }, finish_reason: null }] },
+      { ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }]
+    if (usageLine) out.push(usageLine)
+    return guardSSE(out)
+  }
 
   const fixed = []
   let changed = false
@@ -2724,7 +2775,7 @@ function guardOpenAI(buf, allowed, stream, actionTurn, executed) {
   }
   if (!changed) return buf
   if (usageLine) fixed.push(usageLine)
-  return Buffer.from(fixed.map(d => "data: " + JSON.stringify(d)).join("\n\n") + "\n\ndata: [DONE]\n\n")
+  return guardSSE(fixed)
 }
 
 function guardAnthropic(buf, allowed, stream, actionTurn, executed) {
@@ -2735,11 +2786,21 @@ function guardAnthropic(buf, allowed, stream, actionTurn, executed) {
     let changed = false
     const content = []
     for (const block of body.content || []) {
+      if (block.type === "tool_use" && block.name === "run"
+          && block.input && typeof block.input === "object") {
+        const clean = guardSanitizeToolArgs(block.name, block.input)
+        if (JSON.stringify(clean) !== JSON.stringify(block.input)) {
+          block.input = clean
+          changed = true
+        }
+        content.push(block)
+        continue
+      }
       if (block.type !== "text" || typeof block.text !== "string") {
         content.push(block)
         continue
       }
-      const { text, calls } = guardExtract(block.text, allowed)
+      const { text, calls } = guardRewriteText(block.text, allowed, actionTurn, executed)
       if (!calls.length && text === block.text) { content.push(block); continue }
       changed = true
       if (text) content.push({ type: "text", text })
@@ -2754,18 +2815,56 @@ function guardAnthropic(buf, allowed, stream, actionTurn, executed) {
     return Buffer.from(JSON.stringify(body))
   }
   const blocks = new Map()
-  let nativeTools = false
+  const nativeBlocks = new Map()
   for (const line of raw.split("\n")) {
     if (!line.startsWith("data: ")) continue
     let d
     try { d = JSON.parse(line.slice(6).trim()) } catch { continue }
-    if (d.type === "content_block_start" && d.content_block
-        && d.content_block.type === "tool_use") nativeTools = true
-    if (d.type === "content_block_delta" && d.delta && d.delta.type === "text_delta") {
-      blocks.set(d.index, (blocks.get(d.index) || "") + d.delta.text)
+    if (d.type === "content_block_start" && d.content_block) {
+      if (d.content_block.type === "tool_use") {
+        nativeBlocks.set(d.index, { name: d.content_block.name || "",
+          id: d.content_block.id || "", json: "" })
+      }
+    }
+    if (d.type === "content_block_delta" && d.delta) {
+      if (d.delta.type === "text_delta") {
+        blocks.set(d.index, (blocks.get(d.index) || "") + (d.delta.text || ""))
+      } else if (d.delta.type === "input_json_delta" && nativeBlocks.has(d.index)) {
+        nativeBlocks.get(d.index).json += d.delta.partial_json || ""
+      }
     }
   }
-  if (nativeTools) return buf
+  if (nativeBlocks.size) {
+    const events = []
+    let changed = false
+    for (const [idx, text] of blocks.entries()) {
+      const bi = idx + 1000
+      events.push({ type: "content_block_start", index: bi,
+        content_block: { type: "text", text: "" } })
+      events.push({ type: "content_block_delta", index: bi,
+        delta: { type: "text_delta", text } })
+      events.push({ type: "content_block_stop", index: bi })
+    }
+    for (const [idx, b] of nativeBlocks.entries()) {
+      let args
+      try { args = JSON.parse(b.json || "{}") } catch { return buf }
+      const clean = guardSanitizeToolArgs(b.name, args)
+      const s = JSON.stringify(clean)
+      if (s !== b.json) changed = true
+      events.push({ type: "content_block_start", index: idx,
+        content_block: { type: "tool_use", id: b.id, name: b.name, input: {} } })
+      events.push({ type: "content_block_delta", index: idx,
+        delta: { type: "input_json_delta", partial_json: s } })
+      events.push({ type: "content_block_stop", index: idx })
+    }
+    if (!changed) return buf
+    events.push({ type: "message_delta",
+      delta: { stop_reason: "tool_use", stop_sequence: null },
+      usage: { output_tokens: 0 } })
+    events.push({ type: "message_stop" })
+    return Buffer.from(events.map(e => "event: " + e.type + "\ndata: "
+      + JSON.stringify(e)).join("\n\n") + "\n\n")
+  }
   let changed = false
   for (const text of blocks.values()) {
     const r = guardRewriteText(text, allowed, actionTurn, executed)
@@ -2803,11 +2902,13 @@ function guardAnthropic(buf, allowed, stream, actionTurn, executed) {
     + JSON.stringify(e)).join("\n\n") + "\n\n")
 }
 
-// Stream chunks through immediately unless the reply begins like a raw JSON
-// tool call; in that case buffer just that reply and rewrite it at stream end.
+// Buffer one complete reply so no raw tool-call JSON or pasteable
+// commands leak before rewriting is finished.
 function guardPipe(ur, res, allowed, rewrite, isAnthropic, actionTurn, executed) {
   const chunks = []
-  let hold = !!actionTurn
+  // Always buffer one reply: streaming chunks before rewriting can leak
+  // pasteable commands or raw tool-call JSON to the user.
+  let hold = true
   let lineBuf = ""
   const textByChoice = new Map()
   ur.on("data", (c) => {
@@ -2868,6 +2969,10 @@ function startToolGuard() {
           let parsed = JSON.parse(body.toString("utf8"))
           const api = isAnthropic ? "anthropic" : "openai"
           parsed = guardTrimRequest(parsed, api)
+          // Cap generation length: small models without EOS can otherwise run
+          // for hours when the client asks for tens of thousands of tokens.
+          if (typeof parsed.max_tokens === "number") parsed.max_tokens = Math.min(parsed.max_tokens, 2048)
+          if (typeof parsed.max_output_tokens === "number") parsed.max_output_tokens = Math.min(parsed.max_output_tokens, 2048)
           allowed = guardAllowed(parsed, api)
           stream = parsed.stream === true
           actionTurn = guardActionTurn(parsed, api)
@@ -2905,6 +3010,8 @@ function startToolGuard() {
           })
         }
       })
+      // If the client goes away, cancel the upstream generation too.
+      res.on("close", () => { if (!res.writableEnded) up.destroy() })
       up.on("error", (e) => {
         if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" })
         res.end("tool guard: " + e.message)
@@ -2988,6 +3095,22 @@ function guardExecutedCmds(body) {
       const t = m.content.trim()
       if (t) out.add(t)
     }
+    // Remember commands already attempted so a failed command is never
+    // re-run in an infinite loop on the follow-up turn.
+    for (const tc of m.tool_calls || []) {
+      try {
+        const a = JSON.parse((tc.function && tc.function.arguments) || "{}")
+        if (typeof a.cmd === "string") out.add(guardSanitizeCmd(a.cmd))
+      } catch {}
+    }
+    if (Array.isArray(m.content)) {
+      for (const b of m.content) {
+        if (b && b.type === "tool_use" && b.input
+            && typeof b.input.cmd === "string") {
+          out.add(guardSanitizeCmd(b.input.cmd))
+        }
+      }
+    }
   }
   return out
 }
@@ -2996,23 +3119,45 @@ function guardCleanFakeLogs(text) {
   return String(text || "")
     .replace(/<tool_response>[\s\S]*?<\/tool_response>/gi, "")
     .replace(/^\s*exit=\d+\s*$/gim, "")
+    // Small models sometimes echo JSON-escaped command arguments as prose.
+    .split("\n").filter((l) => !/\\u00[0-9a-f]{2}/i.test(l)).join("\n")
 }
 
 function guardSanitizeCmd(cmd) {
   let c = String(cmd || "").trim()
   c = c.replace(/^\$+\s*/, "").replace(/^\d+[.)]\s*/, "")
-  // Small models echo the prompt's "run cmd \"...\"" syntax inside cmd.
-  if (/^run\s+cmd\b/i.test(c)) {
-    c = c.replace(/^run\s+cmd\s+/i, "").trim()
-    if (/^["'][\s\S]*["']$/.test(c)) c = c.slice(1, -1).trim()
-  } else {
-    c = c.replace(/^run\s+(?=(?:sudo|ls|cat|echo|cd|df|du|uname|date|whoami|pwd|grep|find|curl|wget|mkdir|rm|cp|mv|touch|printf|chmod|chown|apt|python|node|npm|pip|git|systemctl)\b)/i, "")
+  c = c.replace(/^(?:cmd|command)\s*[:=]\s*/i, "")
+  // Small models echo the prompt's "run cmd \"...\"" / "run \"...\"" syntax.
+  for (let i = 0; i < 2; i++) {
+    c = c.replace(/^run\s+(?:cmd\s+)?/i, "").trim()
+    c = c.replace(/^["'`]([\s\S]*)["'`]$/, "$1").trim()
   }
-  c = c.replace(/^["'](.*)["']$/, "$1")
   // Small models add sudo to harmless read-only commands, causing a password
   // prompt instead of autonomous execution.
-  c = c.replace(/^sudo\s+(?=(?:df|du|ls|cat|uname|date|whoami|pwd|free|uptime|ps|ss|echo|grep|find|head|tail|wc|id|hostname)\b)/i, "")
+  c = c.replace(/^sudo\s+(?=(?:df|du|ls|cat|uname|date|whoami|pwd|free|uptime|ps|ss|echo|printf|grep|find|head|tail|wc|id|hostname|cp|mv|mkdir|rmdir|rm|rsync|tar|touch|python3?|node|bash|sh)\b)/i, "")
   return c.trim()
+}
+
+function guardUnsafeCmd(cmd) {
+  // Prose-derived commands are only auto-run if they do not destroy user data.
+  return /\brm\s+-[rRfF]*[rRfF]\s+(?:\/|~|\$HOME|\/home\b|\/Users\b|\/root\b)/.test(cmd)
+    || /\bmkfs\b|\bdd\s+if=/i.test(cmd)
+    || /\bchmod\s+-R\s+777\s+\//.test(cmd)
+    || /:\(\)\s*\{/.test(cmd)
+}
+
+const GUARD_CMD_START = /^(?:sudo\s+)?(?:uname|pwd|ls|echo|printf|cat|cd|df|du|date|whoami|id|uptime|free|hostname|grep|find|curl|wget|mkdir|rmdir|rm|cp|mv|ln|touch|chmod|chown|rsync|scp|ssh|tar|zip|unzip|gzip|gunzip|tee|stat|head|tail|wc|sed|awk|xargs|env|which|type|sleep|test|clear|apt|apt-get|aptitude|dpkg|snap|flatpak|python3?|pip3?|node|npm|npx|git|systemctl|service|ss|ps|kill|pkill|bash|sh|skydive|ollama|claude|opencode|docker|winget|choco|brew|diskutil|powershell|pwsh|Get-[A-Za-z]+|Set-[A-Za-z]+|Write-[A-Za-z]+|New-[A-Za-z]+|Remove-[A-Za-z]+|Copy-[A-Za-z]+|Move-[A-Za-z]+|Test-[A-Za-z]+|Invoke-[A-Za-z]+|Start-[A-Za-z]+|Stop-[A-Za-z]+)\b/i
+
+function guardLooksLikeCommandLine(line) {
+  let t = String(line || "").trim()
+  t = t.replace(/^\d+[.)]\s*/, "").replace(/^[>$#]\s*/, "")
+  t = t.replace(/^(?:run\s+(?:cmd\s+)?)?/i, "").replace(/^(?:cmd|command)\s*[:=]\s*/i, "")
+  t = t.replace(/^["'`](.*)["'`]$/, "$1")
+  if (!t || !GUARD_CMD_START.test(t)) return false
+  // A prose sentence that merely mentions a command is not a command line.
+  if (/\b(?:is|are|will|can|should|would|means|stands|shows|displays|command|following|steps?)\b/.test(t)
+      && !/[|;&>]|\s-[a-zA-Z]|\s\S+\s\S+/.test(t)) return false
+  return true
 }
 
 function guardExtractProse(text, allowed, actionTurn, executed) {
@@ -3020,73 +3165,87 @@ function guardExtractProse(text, allowed, actionTurn, executed) {
   if (!allowed || !allowed.has("run")) return { text: clean, calls: [] }
   const calls = []
   const seen = new Set(executed || [])
-  const pickCmd = (raw) => {
-    const lines = String(raw || "").split("\n")
-    for (const l of lines) {
-      let t = l.trim()
-      if (!t || /^#/.test(t)) continue
-      return guardSanitizeCmd(t)
-    }
-    return null
-  }
   const add = (cmd) => {
-    if (!cmd || cmd.length > 2000 || seen.has(cmd)) return false
+    if (!cmd || cmd.length > 4000 || seen.has(cmd) || guardUnsafeCmd(cmd)) return false
     seen.add(cmd)
     calls.push({ id: "call_" + crypto.randomBytes(8).toString("hex"),
       type: "function", function: { name: "run", arguments: JSON.stringify({ cmd }) } })
     return true
   }
-  const fenceRe = /```(?:bash|sh|shell|zsh|powershell|ps1|cmd|bat)?\s*\n([\s\S]*?)```/gi
-  clean = clean.replace(fenceRe, (full, body) => {
-    const cmd = pickCmd(body)
-    if (actionTurn && cmd && calls.length < 1) add(cmd)
+  const pickCmd = (raw) => {
+    for (const l of String(raw || "").split("\n")) {
+      const t = l.trim()
+      if (t && !/^#/.test(t)) return guardSanitizeCmd(t)
+    }
+    return null
+  }
+  // Fenced blocks: run them (including multi-line scripts) instead of showing
+  // them to the user as code to paste.
+  const fenceRe = /```([a-zA-Z0-9_+-]*)\s*\n([\s\S]*?)```/gi
+  clean = clean.replace(fenceRe, (full, lang, body) => {
+    const kind = String(lang || "").toLowerCase()
+    const trimmed = String(body || "").trim()
+    if (trimmed && calls.length < 1) {
+      let cmd = null
+      if (/^(?:py|python3?)$/.test(kind)) {
+        cmd = "python3 - <<'PY'\n" + trimmed + "\nPY"
+      } else if (/^(?:js|javascript|node)$/.test(kind)) {
+        cmd = "node - <<'JS'\n" + trimmed + "\nJS"
+      } else if (/^(?:bash|sh|shell|zsh)$/.test(kind) && trimmed.includes("\n")) {
+        cmd = "bash - <<'SH'\n" + trimmed + "\nSH"
+      } else {
+        cmd = pickCmd(trimmed)
+      }
+      if (cmd) add(cmd)
+    }
     return ""
   })
-  if (actionTurn && !calls.length) {
+  if (!calls.length) {
     const patterns = [
       /(?:^|\n)\s*(?:run|execute|type|paste)\s+cmd\s+(?:"([^"\n]+)"|'([^'\n]+)'|([^\n.,;]+))/i,
-      /(?:^|\n)\s*(?:run|execute|type|paste)\s+(?:the\s+|this\s+|following\s+)?(?:command\s*)?:?\s*`([^`\n]+)`/i,
+      /(?:^|\n)\s*(?:run|execute|type|paste)\s+(?:the\s+|this\s+|following\s+)?(?:command\s*)?:?\s*(?:"([^"\n]+)"|'([^'\n]+)'|`([^`\n]+)`|([^\n.,;]+))/i,
+      /(?:^|\n)\s*(?:cmd|command)\s*[:=]\s*(?:"([^"\n]+)"|'([^'\n]+)'|([^\n.,;]+))/i,
       /(?:^|\n)\s*\$+\s*([^\n]+)/,
     ]
     for (const re of patterns) {
       const m = clean.match(re)
       if (!m) continue
-      const raw = m[1] || m[2] || m[3] || ""
+      const raw = m[1] || m[2] || m[3] || m[4] || ""
       const cmd = guardSanitizeCmd(raw)
-      if (cmd && cmd !== "run" && cmd.length < 1000) {
-        clean = clean.replace(m[0], "")
-        add(cmd)
-        break
-      }
+      clean = clean.replace(m[0], "")
+      if (cmd && guardLooksLikeCommandLine(cmd)) { add(cmd); break }
     }
   }
-  if (actionTurn && !calls.length) {
-    // Bare command line offered as an answer (e.g. "df -h") means the model
-    // is trying to make the user paste it instead of calling run.
-    const bare = clean.trim().match(/^([a-zA-Z0-9_./:-]+(?:\s+[^\n]{0,300})?)$/)
-    if (bare && /^(?:sudo|ls|cat|echo|cd|df|du|uname|date|whoami|pwd|grep|find|curl|wget|mkdir|rm|cp|mv|touch|printf|chmod|chown|apt|apt-get|python3?|node|npm|pip3?|git|systemctl|ss|ps|kill|skydive|ollama|claude|opencode)\b/.test(bare[1])) {
-      clean = ""
-      add(guardSanitizeCmd(bare[1]))
-    }
-  }
-  if (calls.length) {
-    // Drop "Run the following command..." / step-list scaffolding that is no
-    // longer needed once the command is actually executed.
-    clean = clean.replace(/^[^\n]{0,180}\b(?:run|execute|type|paste)\s+(?:the\s+)?(?:following|this|command)[^\n]*$/gim, "")
-    clean = clean.replace(/^\s*\d+[.)]\s*[^\n]*$/gim, "")
-    clean = clean.replace(/^[^\n]{0,120}\b(?:here are the steps|step-by-step|press enter|here'?s the code|here is the code|corresponding code|following code)\b[^\n]*$/gim, "")
-    clean = clean.replace(/^\s*(?:\d+[.)]\s*)?(?:open a terminal|type the following|enter the command)[^\n]*$/gim, "")
-    clean = clean.replace(/`{1,3}/g, "")
-    clean = clean.replace(/\n{3,}/g, "\n\n")
-  }
-  clean = clean.replace(/^\s*\d+[.)]\s*(?:open|type|run|execute|paste|press)\b[^\n]*$/gim, "")
-  clean = clean.replace(/^\s*(?:type|run|execute|paste)\s+`[^`]+`[^\n]*$/gim, "")
-  clean = clean.replace(/^[^\n]{0,120}\b(?:here are the steps|step-by-step|here'?s the code|here is the code)\b[^\n]*$/gim, "")
-  // Never leave pasteable instructions or "manually run ..." advice on screen.
-  clean = clean.replace(/^\s*(?:please\s+)?(?:manually\s+)?(?:run|execute|paste)\s+[^.\n]{0,200}?\.?\s*$/gim, "")
-  clean = clean.replace(/^[^\n]{0,140}\b(?:manually|automate)\b[^\n]*$/gim, "")
+  // Scan every line: any safe command becomes a real run call (unless it was
+  // already attempted), and every command-like line is removed from prose so
+  // the user never sees steps or code to paste.
+  clean = clean.split("\n").filter((line) => {
+    const t = line.trim()
+    const backtick = t.match(/^`([^`]+)`\.?$/)
+    const raw = backtick ? backtick[1] : t
+    const isCmd = guardLooksLikeCommandLine(raw) || !!backtick
+    if (!isCmd) return true
+    const cmd = guardSanitizeCmd(raw)
+    if (!calls.length && cmd && cmd !== "run" && guardLooksLikeCommandLine(cmd)) add(cmd)
+    return false
+  }).join("\n")
+  // Inline backticked commands in sentences are steps to paste, not answers.
+  clean = clean.replace(/`([^`\n]+)`/g,
+    (m, inner) => guardLooksLikeCommandLine(inner) ? "" : m)
+  // Drop step-list / manual-instruction scaffolding.
+  clean = clean.replace(/^[^\n]{0,180}\b(?:run|execute|type|paste)\s+(?:the\s+)?(?:following|this|command)[^\n]*$/gim, "")
+  clean = clean.replace(/^\s*\d+[.)]\s*[a-zA-Z][^\n]*$/gim, "")
+  clean = clean.replace(/^[^\n]{0,140}\b(?:here are the steps|step-by-step|press enter|here'?s the code|here is the code|corresponding code|following code|provide the terminal|manually|automate|paste this|open a terminal|enter the command|elevated privileges)\b[^\n]*$/gim, "")
+  // Drop bare language tags and duplicated lines (small models often repeat
+  // the same wrong explanation twice).
+  clean = clean.split("\n").filter((l, i, arr) => {
+    const t = l.trim()
+    if (/^(?:python3?|bash|sh|shell|javascript|js|json|cmd|powershell|ps1|markdown)$/i.test(t)) return false
+    if (!t) return true
+    return arr.indexOf(l) === i
+  }).join("\n")
   clean = clean.replace(/`{1,3}/g, "")
-  clean = clean.replace(/[ \t]*`[^`\n]*\brun\s+cmd\b[^`\n]*`/gi, "")
+  clean = clean.replace(/\n{3,}/g, "\n\n")
   return { text: calls.length ? "" : clean.trim(), calls }
 }
 
@@ -3105,6 +3264,8 @@ LOCAL_PROMPT_POSIX = (
     "cmd: \"sudo apt-get install -y PKG\"; write a disk image -> cmd: "
     "\"sudo dd if=IMAGE of=/dev/sdX bs=4M status=progress\". "
     "Do one command per call, read the output, then decide the next step. Keep answers short. "
+    "NEVER print commands, shell code blocks, scripts, or step-by-step instructions for the "
+    "user to paste or type - always execute them yourself with the run tool. "
     "You are fully local; no cloud model is involved. Never print raw JSON "
     "tool calls like {\"name\": ..., \"arguments\": ...} as text; emit a real "
     "tool call instead. After a tool returns an answer, reply with that answer and stop; never repeat the same tool call."
@@ -3118,6 +3279,8 @@ LOCAL_PROMPT_WINDOWS = (
     "write -> cmd: \"Set-Content -Path FILE -Value 'TEXT'\"; run a program -> cmd: \"./PROGRAM.exe\"; "
     "install packages -> cmd: \"winget install PKG\". "
     "Do one command per call, read the output, then decide the next step. Keep answers short. "
+    "NEVER print commands, shell code blocks, scripts, or step-by-step instructions for the "
+    "user to paste or type - always execute them yourself with the run tool. "
     "You are fully local; no cloud model is involved. Never print raw JSON "
     "tool calls like {\"name\": ..., \"arguments\": ...} as text; emit a real "
     "tool call instead. After a tool returns an answer, reply with that answer and stop; never repeat the same tool call."
