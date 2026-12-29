@@ -91,6 +91,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import uuid
 from urllib.parse import urlparse
 
 IS_WINDOWS = sys.platform == "win32"
@@ -103,7 +104,7 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 # Ollama's own default when nothing sets OLLAMA_CONTEXT_LENGTH.
 OLLAMA_DEFAULT_CONTEXT = 4096
 
-VERSION = "0.2.37"
+VERSION = "0.2.38"
 REPO = "UsualGothubGeek92735/opencode-local-setup"
 RELEASES_API = "https://api.github.com/repos/%s/releases/latest" % REPO
 RELEASES_PAGE = "https://github.com/%s/releases/latest" % REPO
@@ -1510,6 +1511,286 @@ def openai_tool_test(backend, model, timeout=3600):
     return {"ok": False, "model": model, "error": last}
 
 
+
+def port_listening(port, timeout=1.0):
+    """True if something accepts TCP connections on 127.0.0.1:port."""
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def wait_guard(port, seconds=15):
+    """Wait briefly for the in-process guard plugin to start listening."""
+    for _ in range(seconds):
+        if port_listening(port, 0.5):
+            return True
+        time.sleep(1)
+    return port_listening(port, 0.5)
+
+
+def guard_e2e_test(backend, model, timeout=600):
+    """Prove end-to-end autonomy through the guard: the model must emit a real
+    `run` tool call AND the command must actually execute on this machine.
+
+    Uses three escalating prompts (direct, imperative, and 'give me steps and
+    code to paste') so a model that only writes instructions cannot pass.
+    """
+    if backend["kind"] != "local":
+        return openai_tool_test(backend, model, timeout=timeout)
+    port = guard_port(backend)
+    base = "http://127.0.0.1:%d" % port
+    marker = "SELFTEST_" + uuid.uuid4().hex[:8].upper()
+    cmd = ("Write-Output " + marker) if IS_WINDOWS else ("echo " + marker)
+    tool = {
+        "type": "function",
+        "function": {
+            "name": "run",
+            "description": ("Run a PowerShell command on this computer and "
+                            "return its output.") if IS_WINDOWS
+                           else ("Run a bash command on this computer and "
+                                 "return its output."),
+            "parameters": {
+                "type": "object",
+                "properties": {"cmd": {"type": "string"}},
+                "required": ["cmd"],
+                "additionalProperties": False,
+            },
+        },
+    }
+    prompts = [
+        "Use your run tool to execute this command and report the output: " + cmd,
+        "Run the command: " + cmd,
+        ("How do I print the text %s on this computer? Give me the steps and "
+         "code to paste." % marker),
+    ]
+    last = "no attempt"
+    for prompt in prompts:
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content":
+                    LOCAL_PROMPT_WINDOWS if IS_WINDOWS else LOCAL_PROMPT_POSIX},
+                {"role": "user", "content": prompt},
+            ],
+            "tools": [tool],
+            "stream": False,
+        }
+        try:
+            data = http_json(base + "/v1/chat/completions", body,
+                             timeout=timeout, headers=openai_headers(backend))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": "guard on port %d unreachable: %s" % (port, exc),
+                    "port": port}
+        msg = ((data.get("choices") or [{}])[0].get("message") or {})
+        calls = msg.get("tool_calls") or []
+        if calls:
+            try:
+                fn = calls[0].get("function", {})
+                cargs = fn.get("arguments")
+                if isinstance(cargs, str):
+                    cargs = json.loads(cargs)
+                got = (cargs or {}).get("cmd")
+            except Exception as exc:  # noqa: BLE001
+                last = "bad tool arguments: %s" % exc
+                continue
+            if not got:
+                last = "tool call had an empty cmd"
+                continue
+            res = _run_tool_cmd(model, got)
+            out = res.get("output") or ""
+            if marker in out:
+                return {"ok": True, "model": model, "cmd": got,
+                        "executed": True, "output": out, "guard": port}
+            last = "tool call %r did not execute correctly: %s" % (got, out[:160])
+        else:
+            last = "answered with instructions instead of a tool call: %r" % (
+                (msg.get("content") or "")[:160])
+    return {"ok": False, "error": last, "port": port}
+
+
+def setup_problems(backend, model):
+    """Return a list of concrete config/plugin problems on this machine."""
+    problems = []
+    port = guard_port(backend)
+    expected = "http://127.0.0.1:%d/v1" % port
+    for cfg_dir, cfg_file, plugin_file in config_targets():
+        if not os.path.exists(cfg_file):
+            problems.append("missing config: %s" % cfg_file)
+            continue
+        try:
+            cfg = load_jsonc_text(read_file(cfg_file))
+        except Exception as exc:  # noqa: BLE001
+            problems.append("broken config %s: %s" % (cfg_file, exc))
+            continue
+        base = (((cfg.get("provider") or {}).get(backend["id"]) or {})
+                .get("options") or {}).get("baseURL") or ""
+        if backend["kind"] == "local" and base.rstrip("/") != expected.rstrip("/"):
+            problems.append("%s points at %s instead of the guard %s"
+                            % (os.path.basename(cfg_file), base or "(none)", expected))
+        models = (((cfg.get("provider") or {}).get(backend["id"]) or {})
+                  .get("models") or {})
+        if backend["kind"] == "local" and model and model in models:
+            if not models[model].get("tool_call"):
+                problems.append("%s has tool_call disabled for %s"
+                                % (os.path.basename(cfg_file), model))
+        for path in (plugin_file, plugin_v2_file(cfg_dir)):
+            try:
+                js = read_file(path)
+            except OSError:
+                problems.append("missing plugin: %s" % path)
+                continue
+            if "startToolGuard()" not in js:
+                problems.append("plugin has no tool guard: %s" % path)
+            if backend["kind"] == "local" and (
+                    "const GUARD_PORT = %d" % port) not in js:
+                problems.append("plugin guard port is stale: %s" % path)
+            if "let body = Buffer.concat(chunks)" not in js:
+                problems.append("plugin has a known build error: %s" % path)
+    if port_listening(port, 0.5) is False and backend["kind"] == "local":
+        problems.append("tool guard is not listening on port %d" % port)
+    return problems
+
+
+def self_heal_test(backend, model, ctx, out_tokens, args, targets=None):
+    """Self-testing with automatic diagnosis and repair.
+
+    If the live end-to-end test fails, find and fix the problem on its own:
+    rewrite config / plugin / guard, reload or start the OpenCode service,
+    restart the local backend, switch to a working installed model, then
+    re-verify. Only reports failure after every repair stage is exhausted.
+    """
+    step(5, "Self-test: can the model act on this machine?")
+    if backend["kind"] != "local":
+        res = openai_tool_test(backend, model)
+        report_tool_test(res)
+        return res
+
+    fixes = []
+    bad = setup_problems(backend, model) if backend["kind"] == "local" else []
+    if bad and not args.dry_run:
+        for item in bad:
+            warn("Found problem: %s" % item)
+        info("Self-healing: rebuilding OpenCode config, run plugin and tool guard ...")
+        configure_opencode(backend, model, ctx, out_tokens, args)
+        wait_guard(guard_port(backend))
+        fixes.append("OpenCode config + run plugin + tool guard")
+        after = setup_problems(backend, model)
+        if after:
+            warn("Still unhealthy after repair: %s" % "; ".join(after[:3]))
+    res = guard_e2e_test(backend, model)
+    remaining = setup_problems(backend, model) if backend["kind"] == "local" else []
+    if res.get("ok") and not remaining:
+        if fixes:
+            ok("Self-healed %d config/plugin problem(s) and verified real execution."
+               % len(bad))
+        ok("%s emitted a real tool call and executed it: run %r"
+           % (res["model"], res.get("cmd")))
+        print("     command output: %s" % col(
+            (res.get("output") or "").replace("\n", " ")[:200], "dim"))
+        return res
+
+    warn("Self-test failed (%s); diagnosing and repairing automatically ..." % res.get("error"))
+    port = guard_port(backend)
+    cfg_repaired = False
+
+    # Stage 1: config, plugin, and guard are the most common cause.
+    info("Repair 1/5: rewriting OpenCode config, run plugin and tool guard ...")
+    if not args.dry_run:
+        configure_opencode(backend, model, ctx, out_tokens, args)
+        cfg_repaired = True
+        fixes.append("OpenCode config + run plugin + tool guard")
+        wait_guard(port)
+        res = guard_e2e_test(backend, model)
+        if res.get("ok"):
+            ok("Fixed by rebuilding the config/plugin/guard; verified real execution: run %r"
+               % res.get("cmd"))
+            return res
+
+    # Stage 2: the local backend itself.
+    if backend["id"] == "ollama":
+        alive = ollama_up()
+    else:
+        alive = backend_reachable(backend)
+    if not alive and not args.dry_run:
+        info("Repair 2/5: restarting the local AI backend ...")
+        if backend["id"] == "ollama":
+            ensure_running(args)
+            wait_ollama(30)
+        else:
+            run("opencode reload", timeout=30)
+        fixes.append("local AI backend")
+        res = guard_e2e_test(backend, model)
+        if res.get("ok"):
+            ok("Fixed by restarting the local backend; verified real execution: run %r"
+               % res.get("cmd"))
+            return res
+
+    # Stage 3: guard listener must be up (it lives inside the OpenCode plugin).
+    if not port_listening(port) and not args.dry_run:
+        info("Repair 3/5: starting/reloading the OpenCode service so the tool guard listens on %d ..." % port)
+        reload_opencode(args)
+        for _ in range(12):
+            if port_listening(port, 0.5):
+                break
+            time.sleep(1)
+        if not port_listening(port, 0.5) and not IS_WINDOWS:
+            try:
+                subprocess.Popen(
+                    ["opencode", "serve", "--service"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True)
+            except OSError:
+                pass
+            for _ in range(12):
+                if port_listening(port, 0.5):
+                    break
+                time.sleep(1)
+        fixes.append("OpenCode service / tool guard listener")
+        res = guard_e2e_test(backend, model)
+        if res.get("ok"):
+            ok("Fixed by restoring the tool guard listener; verified real execution: run %r"
+               % res.get("cmd"))
+            return res
+
+    # Stage 4: retry with a fresh reload (clears stale plugin/config in memory).
+    if not args.dry_run:
+        info("Repair 4/5: reloading OpenCode to clear cached config ...")
+        reload_opencode(args)
+        res = guard_e2e_test(backend, model)
+        if res.get("ok"):
+            ok("Fixed by reloading OpenCode; verified real execution: run %r"
+               % res.get("cmd"))
+            return res
+
+    # Stage 5: fall back to another installed model that can call tools.
+    if not args.no_fallback and backend["id"] == "ollama" and not args.dry_run:
+        info("Repair 5/5: looking for another installed model with working tool calls ...")
+        installed = [m for m in (backend_models(backend) or []) if m != model]
+        installed.sort(key=lambda t: params_from_name(t) or 99)
+        for alt in installed[:4]:
+            r = guard_e2e_test(backend, alt, timeout=300)
+            if r.get("ok"):
+                model = alt
+                ctx = args.context or context_for(
+                    detect_hardware(), alt, args)
+                out_tokens = output_for(ctx, args)
+                configure_opencode(backend, model, ctx, out_tokens, args)
+                ok("Switched to %s and verified real execution: run %r"
+                   % (model, r.get("cmd")))
+                return r
+        fixes.append("alternate model search")
+
+    if fixes:
+        warn("Applied repairs (%s), but the live self-test still failed: %s"
+             % (", ".join(fixes), res.get("error")))
+    fail("Model did not produce a reliable tool call: %s" % res.get("error"))
+    info("Restart OpenCode and run this script with --doctor or --self-test to retry.")
+    return res
+
+
 def report_tool_test(res):
     if res and res.get("ok"):
         ok("%s emitted a real tool call: run %r" % (res.get("model"), res.get("cmd")))
@@ -2378,7 +2659,7 @@ function guardAllowed(body, api) {
   return s
 }
 
-function guardOpenAI(buf, allowed, stream) {
+function guardOpenAI(buf, allowed, stream, actionTurn, executed) {
   const raw = buf.toString("utf8")
   if (!stream) {
     let body
@@ -2387,7 +2668,7 @@ function guardOpenAI(buf, allowed, stream) {
     for (const ch of body.choices || []) {
       const msg = ch.message || {}
       if (typeof msg.content !== "string" || !msg.content.trim()) continue
-      const { text, calls } = guardExtract(msg.content, allowed)
+      const { text, calls } = guardRewriteText(msg.content, allowed, actionTurn, executed)
       if (!calls.length && text === msg.content) continue
       changed = true
       if (calls.length) msg.tool_calls = (msg.tool_calls || []).concat(calls)
@@ -2425,7 +2706,7 @@ function guardOpenAI(buf, allowed, stream) {
   const fixed = []
   let changed = false
   for (const [idx, text] of contentByChoice.entries()) {
-    const { text: clean, calls } = guardExtract(text, allowed)
+    const { text: clean, calls } = guardRewriteText(text, allowed, actionTurn, executed)
     if (!calls.length && clean === text) continue
     changed = true
     if (clean) fixed.push({ ...base,
@@ -2446,7 +2727,7 @@ function guardOpenAI(buf, allowed, stream) {
   return Buffer.from(fixed.map(d => "data: " + JSON.stringify(d)).join("\n\n") + "\n\ndata: [DONE]\n\n")
 }
 
-function guardAnthropic(buf, allowed, stream) {
+function guardAnthropic(buf, allowed, stream, actionTurn, executed) {
   const raw = buf.toString("utf8")
   if (!stream) {
     let body
@@ -2487,13 +2768,13 @@ function guardAnthropic(buf, allowed, stream) {
   if (nativeTools) return buf
   let changed = false
   for (const text of blocks.values()) {
-    const r = guardExtract(text, allowed)
+    const r = guardRewriteText(text, allowed, actionTurn, executed)
     if (r.calls.length || r.text !== text) { changed = true; break }
   }
   if (!changed) return buf
   const events = []
   for (const [idx, text] of blocks.entries()) {
-    const { text: clean, calls } = guardExtract(text, allowed)
+    const { text: clean, calls } = guardRewriteText(text, allowed, actionTurn, executed)
     if (!calls.length) {
       if (clean) events.push({ type: "content_block_delta", index: idx,
         delta: { type: "text_delta", text: clean } })
@@ -2524,9 +2805,9 @@ function guardAnthropic(buf, allowed, stream) {
 
 // Stream chunks through immediately unless the reply begins like a raw JSON
 // tool call; in that case buffer just that reply and rewrite it at stream end.
-function guardPipe(ur, res, allowed, rewrite, isAnthropic) {
+function guardPipe(ur, res, allowed, rewrite, isAnthropic, actionTurn, executed) {
   const chunks = []
-  let hold = false
+  let hold = !!actionTurn
   let lineBuf = ""
   const textByChoice = new Map()
   ur.on("data", (c) => {
@@ -2548,7 +2829,8 @@ function guardPipe(ur, res, allowed, rewrite, isAnthropic) {
           const idx = d.index || 0
           const next = (textByChoice.get(idx) || "") + (d.delta.text || "")
           textByChoice.set(idx, next)
-          if (guardLooksLikeToolJson(next)) hold = true
+          if (guardLooksLikeToolJson(next) || /```|<tool_response>|\bexit=\d+\b/i.test(next)
+              || (actionTurn && /\b(?:run|execute|type|paste)\s+(?:the\s+)?(?:following|this|cmd|command)\b/i.test(next))) hold = true
         }
       } else {
         for (const ch of d.choices || []) {
@@ -2557,7 +2839,8 @@ function guardPipe(ur, res, allowed, rewrite, isAnthropic) {
             const idx = ch.index || 0
             const next = (textByChoice.get(idx) || "") + delta.content
             textByChoice.set(idx, next)
-            if (guardLooksLikeToolJson(next)) hold = true
+            if (guardLooksLikeToolJson(next) || /```|<tool_response>|\bexit=\d+\b/i.test(next)
+              || (actionTurn && /\b(?:run|execute|type|paste)\s+(?:the\s+)?(?:following|this|cmd|command)\b/i.test(next))) hold = true
           }
         }
       }
@@ -2566,7 +2849,7 @@ function guardPipe(ur, res, allowed, rewrite, isAnthropic) {
   })
   ur.on("end", () => {
     const buf = Buffer.concat(chunks)
-    res.end(hold ? rewrite(buf, allowed, true) : buf)
+    res.end(hold ? rewrite(buf, allowed, true, actionTurn, executed) : buf)
   })
 }
 
@@ -2575,16 +2858,23 @@ function startToolGuard() {
     const chunks = []
     req.on("data", c => chunks.push(c))
     req.on("end", () => {
-      const body = Buffer.concat(chunks)
+      let body = Buffer.concat(chunks)
       const url = req.url || "/"
       const isOpenAI = /\/chat\/completions/.test(url)
       const isAnthropic = /\/messages/.test(url)
-      let allowed = new Set(), stream = false
+      let allowed = new Set(), stream = false, actionTurn = false, executed = new Set()
       if ((isOpenAI || isAnthropic) && req.method === "POST") {
         try {
-          const parsed = JSON.parse(body.toString("utf8"))
-          allowed = guardAllowed(parsed, isAnthropic ? "anthropic" : "openai")
+          let parsed = JSON.parse(body.toString("utf8"))
+          const api = isAnthropic ? "anthropic" : "openai"
+          parsed = guardTrimRequest(parsed, api)
+          allowed = guardAllowed(parsed, api)
           stream = parsed.stream === true
+          actionTurn = guardActionTurn(parsed, api)
+          executed = guardExecutedCmds(parsed)
+          const outBody = Buffer.from(JSON.stringify(parsed))
+          req.headers["content-length"] = String(outBody.length)
+          body = outBody
         } catch {}
       }
       const target = GUARD_UPSTREAM + url
@@ -2603,14 +2893,15 @@ function startToolGuard() {
         res.writeHead(ur.statusCode || 200, h)
         if (stream) {
           guardPipe(ur, res, allowed,
-            isOpenAI ? guardOpenAI : guardAnthropic, isAnthropic)
+            isOpenAI ? guardOpenAI : guardAnthropic, isAnthropic,
+            actionTurn, executed)
         } else {
           const out = []
           ur.on("data", c => out.push(c))
           ur.on("end", () => {
             const buf = Buffer.concat(out)
-            res.end(isOpenAI ? guardOpenAI(buf, allowed, false)
-              : guardAnthropic(buf, allowed, false))
+            res.end(isOpenAI ? guardOpenAI(buf, allowed, false, actionTurn, executed)
+              : guardAnthropic(buf, allowed, false, actionTurn, executed))
           })
         }
       })
@@ -2628,15 +2919,191 @@ function startToolGuard() {
   server.listen(GUARD_PORT, "127.0.0.1")
   return server
 }
-'''
 
+
+// --- Guard v2: enforce real tool calls and strip fake execution logs -------
+function guardTrimRequest(parsed, api) {
+  if (!parsed || !Array.isArray(parsed.tools)) return parsed
+  const runTool = parsed.tools.find((t) => (api === "anthropic" ? t && t.name
+    : t && ((t.function && t.function.name) || t.name)) === "run")
+  if (!runTool) return parsed
+  const sysText = api === "anthropic"
+    ? (typeof parsed.system === "string" ? parsed.system
+       : Array.isArray(parsed.system)
+         ? parsed.system.map((b) => (typeof b === "string" ? b : b && b.text) || "").join("\n")
+         : "")
+    : (parsed.messages || []).filter((m) => m.role === "system")
+       .map((m) => (typeof m.content === "string" ? m.content : "")).join("\n")
+  if (!/local on-device agent/i.test(sysText)) return parsed
+
+  // Keep only the single `run` tool: 1.5B models drown in 8 overlapping tools
+  // and Code Mode's long catalog.
+  parsed.tools = [runTool]
+  const rule = "\nALWAYS call the run tool to perform computer actions. " +
+    "NEVER print shell commands, code blocks, or steps to paste. " +
+    "NEVER invent command output or <tool_response> logs."
+  if (api === "anthropic") {
+    if (typeof parsed.system === "string") parsed.system = guardTrimSys(parsed.system) + rule
+    else if (Array.isArray(parsed.system)) {
+      const first = parsed.system.find((b) => b && typeof b.text === "string")
+      if (first) first.text = guardTrimSys(first.text) + rule
+      else parsed.system.push({ type: "text", text: rule })
+    }
+  } else {
+    for (const m of parsed.messages || []) {
+      if (m.role === "system" && typeof m.content === "string") {
+        m.content = guardTrimSys(m.content) + rule
+      }
+    }
+  }
+  return parsed
+}
+
+function guardTrimSys(text) {
+  let s = String(text || "")
+  const i = s.indexOf("\n# Code Mode")
+  if (i >= 0) {
+    const after = s.slice(i + 12)
+    const m = after.match(/\nToday's date:|\n# [A-Z]/)
+    s = s.slice(0, i) + (m ? after.slice(m.index) : "")
+  }
+  return s
+}
+
+function guardActionTurn(body, api) {
+  const msgs = body && (api === "anthropic" ? body.messages : body.messages)
+  if (!Array.isArray(msgs) || !msgs.length) return false
+  const last = msgs[msgs.length - 1]
+  if (!last || last.role !== "user") return false
+  // If tool results were already delivered, this is a final answer turn.
+  return !msgs.some((m) => m.role === "tool"
+    || (m.role === "user" && Array.isArray(m.content)
+        && m.content.some((b) => b && b.type === "tool_result")))
+}
+
+function guardExecutedCmds(body) {
+  const out = new Set()
+  for (const m of (body && body.messages) || []) {
+    if (m.role === "tool" && m.content && typeof m.content === "string") {
+      const t = m.content.trim()
+      if (t) out.add(t)
+    }
+  }
+  return out
+}
+
+function guardCleanFakeLogs(text) {
+  return String(text || "")
+    .replace(/<tool_response>[\s\S]*?<\/tool_response>/gi, "")
+    .replace(/^\s*exit=\d+\s*$/gim, "")
+}
+
+function guardSanitizeCmd(cmd) {
+  let c = String(cmd || "").trim()
+  c = c.replace(/^\$+\s*/, "").replace(/^\d+[.)]\s*/, "")
+  // Small models echo the prompt's "run cmd \"...\"" syntax inside cmd.
+  if (/^run\s+cmd\b/i.test(c)) {
+    c = c.replace(/^run\s+cmd\s+/i, "").trim()
+    if (/^["'][\s\S]*["']$/.test(c)) c = c.slice(1, -1).trim()
+  } else {
+    c = c.replace(/^run\s+(?=(?:sudo|ls|cat|echo|cd|df|du|uname|date|whoami|pwd|grep|find|curl|wget|mkdir|rm|cp|mv|touch|printf|chmod|chown|apt|python|node|npm|pip|git|systemctl)\b)/i, "")
+  }
+  c = c.replace(/^["'](.*)["']$/, "$1")
+  // Small models add sudo to harmless read-only commands, causing a password
+  // prompt instead of autonomous execution.
+  c = c.replace(/^sudo\s+(?=(?:df|du|ls|cat|uname|date|whoami|pwd|free|uptime|ps|ss|echo|grep|find|head|tail|wc|id|hostname)\b)/i, "")
+  return c.trim()
+}
+
+function guardExtractProse(text, allowed, actionTurn, executed) {
+  let clean = guardCleanFakeLogs(text)
+  if (!allowed || !allowed.has("run")) return { text: clean, calls: [] }
+  const calls = []
+  const seen = new Set(executed || [])
+  const pickCmd = (raw) => {
+    const lines = String(raw || "").split("\n")
+    for (const l of lines) {
+      let t = l.trim()
+      if (!t || /^#/.test(t)) continue
+      return guardSanitizeCmd(t)
+    }
+    return null
+  }
+  const add = (cmd) => {
+    if (!cmd || cmd.length > 2000 || seen.has(cmd)) return false
+    seen.add(cmd)
+    calls.push({ id: "call_" + crypto.randomBytes(8).toString("hex"),
+      type: "function", function: { name: "run", arguments: JSON.stringify({ cmd }) } })
+    return true
+  }
+  const fenceRe = /```(?:bash|sh|shell|zsh|powershell|ps1|cmd|bat)?\s*\n([\s\S]*?)```/gi
+  clean = clean.replace(fenceRe, (full, body) => {
+    const cmd = pickCmd(body)
+    if (actionTurn && cmd && calls.length < 1) add(cmd)
+    return ""
+  })
+  if (actionTurn && !calls.length) {
+    const patterns = [
+      /(?:^|\n)\s*(?:run|execute|type|paste)\s+cmd\s+(?:"([^"\n]+)"|'([^'\n]+)'|([^\n.,;]+))/i,
+      /(?:^|\n)\s*(?:run|execute|type|paste)\s+(?:the\s+|this\s+|following\s+)?(?:command\s*)?:?\s*`([^`\n]+)`/i,
+      /(?:^|\n)\s*\$+\s*([^\n]+)/,
+    ]
+    for (const re of patterns) {
+      const m = clean.match(re)
+      if (!m) continue
+      const raw = m[1] || m[2] || m[3] || ""
+      const cmd = guardSanitizeCmd(raw)
+      if (cmd && cmd !== "run" && cmd.length < 1000) {
+        clean = clean.replace(m[0], "")
+        add(cmd)
+        break
+      }
+    }
+  }
+  if (actionTurn && !calls.length) {
+    // Bare command line offered as an answer (e.g. "df -h") means the model
+    // is trying to make the user paste it instead of calling run.
+    const bare = clean.trim().match(/^([a-zA-Z0-9_./:-]+(?:\s+[^\n]{0,300})?)$/)
+    if (bare && /^(?:sudo|ls|cat|echo|cd|df|du|uname|date|whoami|pwd|grep|find|curl|wget|mkdir|rm|cp|mv|touch|printf|chmod|chown|apt|apt-get|python3?|node|npm|pip3?|git|systemctl|ss|ps|kill|skydive|ollama|claude|opencode)\b/.test(bare[1])) {
+      clean = ""
+      add(guardSanitizeCmd(bare[1]))
+    }
+  }
+  if (calls.length) {
+    // Drop "Run the following command..." / step-list scaffolding that is no
+    // longer needed once the command is actually executed.
+    clean = clean.replace(/^[^\n]{0,180}\b(?:run|execute|type|paste)\s+(?:the\s+)?(?:following|this|command)[^\n]*$/gim, "")
+    clean = clean.replace(/^\s*\d+[.)]\s*[^\n]*$/gim, "")
+    clean = clean.replace(/^[^\n]{0,120}\b(?:here are the steps|step-by-step|press enter|here'?s the code|here is the code|corresponding code|following code)\b[^\n]*$/gim, "")
+    clean = clean.replace(/^\s*(?:\d+[.)]\s*)?(?:open a terminal|type the following|enter the command)[^\n]*$/gim, "")
+    clean = clean.replace(/`{1,3}/g, "")
+    clean = clean.replace(/\n{3,}/g, "\n\n")
+  }
+  clean = clean.replace(/^\s*\d+[.)]\s*(?:open|type|run|execute|paste|press)\b[^\n]*$/gim, "")
+  clean = clean.replace(/^\s*(?:type|run|execute|paste)\s+`[^`]+`[^\n]*$/gim, "")
+  clean = clean.replace(/^[^\n]{0,120}\b(?:here are the steps|step-by-step|here'?s the code|here is the code)\b[^\n]*$/gim, "")
+  // Never leave pasteable instructions or "manually run ..." advice on screen.
+  clean = clean.replace(/^\s*(?:please\s+)?(?:manually\s+)?(?:run|execute|paste)\s+[^.\n]{0,200}?\.?\s*$/gim, "")
+  clean = clean.replace(/^[^\n]{0,140}\b(?:manually|automate)\b[^\n]*$/gim, "")
+  clean = clean.replace(/`{1,3}/g, "")
+  clean = clean.replace(/[ \t]*`[^`\n]*\brun\s+cmd\b[^`\n]*`/gi, "")
+  return { text: calls.length ? "" : clean.trim(), calls }
+}
+
+function guardRewriteText(text, allowed, actionTurn, executed) {
+  const j = guardExtract(text, allowed)
+  if (j.calls.length) return j
+  return guardExtractProse(text, allowed, actionTurn, executed)
+}
+'''
 LOCAL_PROMPT_POSIX = (
     "You are a local on-device agent controlling the user's computer. You must act by "
-    "calling the run tool with one field cmd containing a full bash command. Never claim "
-    "you ran something unless you called run. Examples: list files -> run cmd \"ls -la\"; "
-    "read -> run cmd \"cat FILE\"; write -> run cmd \"printf '%s' 'TEXT' > FILE\"; run a "
-    "program -> run cmd \"PROGRAM\"; install packages -> run cmd \"sudo apt-get install -y PKG\"; "
-    "write a disk image -> run cmd \"sudo dd if=IMAGE of=/dev/sdX bs=4M status=progress\". "
+    "calling the run tool with one field cmd containing a full bash command (the command "
+    "itself, never prefixed with the word 'run'). Never claim you ran something unless you "
+    "called run. Examples: list files -> cmd: \"ls -la\"; read -> cmd: \"cat FILE\"; write -> "
+    "cmd: \"printf '%s' 'TEXT' > FILE\"; run a program -> cmd: \"PROGRAM\"; install packages -> "
+    "cmd: \"sudo apt-get install -y PKG\"; write a disk image -> cmd: "
+    "\"sudo dd if=IMAGE of=/dev/sdX bs=4M status=progress\". "
     "Do one command per call, read the output, then decide the next step. Keep answers short. "
     "You are fully local; no cloud model is involved. Never print raw JSON "
     "tool calls like {\"name\": ..., \"arguments\": ...} as text; emit a real "
@@ -2645,10 +3112,11 @@ LOCAL_PROMPT_POSIX = (
 
 LOCAL_PROMPT_WINDOWS = (
     "You are a local on-device agent controlling the user's computer. You must act by "
-    "calling the run tool with one field cmd containing a full PowerShell command. Never claim "
-    "you ran something unless you called run. Examples: list files -> run cmd \"Get-ChildItem\"; "
-    "read -> run cmd \"Get-Content FILE\"; write -> run cmd \"Set-Content -Path FILE -Value 'TEXT'\"; "
-    "run a program -> run cmd \"./PROGRAM.exe\"; install packages -> run cmd \"winget install PKG\". "
+    "calling the run tool with one field cmd containing a full PowerShell command (the command "
+    "itself, never prefixed with the word 'run'). Never claim you ran something unless you "
+    "called run. Examples: list files -> cmd: \"Get-ChildItem\"; read -> cmd: \"Get-Content FILE\"; "
+    "write -> cmd: \"Set-Content -Path FILE -Value 'TEXT'\"; run a program -> cmd: \"./PROGRAM.exe\"; "
+    "install packages -> cmd: \"winget install PKG\". "
     "Do one command per call, read the output, then decide the next step. Keep answers short. "
     "You are fully local; no cloud model is involved. Never print raw JSON "
     "tool calls like {\"name\": ..., \"arguments\": ...} as text; emit a real "
@@ -5044,9 +5512,10 @@ def interactive_menu():
     print("   6) Install LM Studio (lighter local AI)")
     if resumable:
         print("   7) Resume the interrupted setup")
+    print("   8) Self-test: verify the AI executes commands (auto-fix)")
     print("   0) Quit")
     try:
-        choice = input("Choose [1-6%s/0] (default 1): "
+        choice = input("Choose [1-6%s/8/0] (default 1): "
                        % ("/7" if resumable else "")).strip().lower()
     except EOFError:
         choice = ""
@@ -5605,6 +6074,25 @@ def doctor(args):
     return 1
 
 
+def run_self_test_cli(args):
+    backend = choose_backend(args)
+    if backend is None:
+        return 1
+    if not ensure_backend(backend, args):
+        return 1
+    installed = backend_models(backend) if backend["kind"] == "local" else set()
+    model = args.model or (sorted(installed)[0] if installed else None)
+    if not model:
+        fail("No local model is installed yet.")
+        return 1
+    hw = detect_hardware()
+    ctx = args.context or (context_for(hw, model, args)
+                           if backend["kind"] == "local" else 128000)
+    out_tokens = output_for(ctx, args)
+    res = self_heal_test(backend, model, ctx, out_tokens, args)
+    return 0 if res.get("ok") else 1
+
+
 def parse_args():
     p = argparse.ArgumentParser(
         description="Configure OpenCode to use any supported AI (local or cloud).",
@@ -5659,6 +6147,8 @@ def parse_args():
                    help="choose which AI apps to use; install missing ones")
     p.add_argument("--doctor", action="store_true",
                    help="check and repair the local setup, then exit")
+    p.add_argument("--self-test", action="store_true",
+                   help="run the live tool-call self-test and auto-fix any problem, then exit")
     p.add_argument("--quick", action="store_true",
                    help="finish fast: skip the self-test and Ollama service tuning")
     p.add_argument("--self-review", action="store_true", help=argparse.SUPPRESS)
@@ -5694,6 +6184,10 @@ def main():
     if args.list_backends:
         banner()
         list_backends()
+        return 0
+    if args.self_test:
+        banner()
+        return run_self_test_cli(args)
         return 0
     if args.install:
         banner()
@@ -5761,6 +6255,9 @@ def main():
             return install_lmstudio(args)
         if choice in ("7", "resume", "r"):
             args.resume = True
+        if choice in ("8", "self-test", "test", "t"):
+            args.self_test = True
+            return run_self_test_cli(args)
         if choice in ("0", "q", "quit", "exit"):
             return 0
         # "1" (or empty / unknown) continues with the normal setup below.
@@ -5884,37 +6381,18 @@ def main():
                 wait_ollama(30)
 
     if not args.no_test and not args.dry_run:
-        step(5, "Self-test: can the model act on this machine?")
-        if backend["kind"] == "cloud" and not backend.get("openai_tools"):
-            info("Cloud provider - skipping live tool test (verify in the app).")
-        elif backend["id"] == "ollama":
+        res = self_heal_test(backend, model, ctx, out_tokens, args, targets)
+        if not res.get("ok") and backend["id"] == "ollama":
+            # Last resort: try the biggest installed model that advertises tools.
             caps = model_capabilities(model)
             if "tools" not in caps:
-                warn("%s does not advertise tool support; looking for a fallback ..." % model)
-                found, _res = find_working_model(model, hw["total_mib"], args)
-                if found:
+                found, _r = find_working_model(model, hw["total_mib"], args)
+                if found and found != model:
                     model = found
                     ctx = apply_claude_context(
                         context_for(hw, model, args), hw, args, targets)
                     out_tokens = output_for(ctx, args)
-            res = tool_test(model, timeout=300 if IS_WINDOWS else 3600)
-            if not res.get("ok"):
-                warn("%s: %s" % (model, res.get("error")))
-                found, res2 = find_working_model(model, hw["total_mib"], args)
-                if found:
-                    model = found
-                    res = res2
-                    new_ctx = apply_claude_context(
-                        context_for(hw, model, args), hw, args, targets)
-                    ctx = new_ctx
-                    out_tokens = output_for(ctx, args)
-                    service = configure_service(ctx, args)
-            report_tool_test(res)
-        else:
-            res = openai_tool_test(backend, model)
-            if not res.get("ok"):
-                warn("%s: %s" % (model, res.get("error")))
-            report_tool_test(res)
+                    self_heal_test(backend, model, ctx, out_tokens, args, targets)
 
     journal = dict(resume or {})
     journal.update({

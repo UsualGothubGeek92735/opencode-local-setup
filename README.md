@@ -521,6 +521,31 @@ See [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
 ## Updates
 
+### 2026-12-28 (the AI now acts instead of giving steps to paste; self-healing self-test)
+
+- **Fixed "it just gives me the steps and code to paste".** The local-run
+  plugin's loopback tool guard now trims OpenCode's long Code Mode catalog and
+  overlapping tool list down to the single `run` tool for small local models,
+  so `qwen2.5:1.5b` / `qwen2.5-coder:1.5b` reliably emit real tool calls.
+  If a model still answers with a ```` ```bash ```` block, typed command, or
+  "run the following command" instructions, the guard turns that command into
+  a genuine `run` tool call instead of showing pasteable steps.
+- **Fixed "Ollama says the logs are the successful execution".** Hallucinated
+  `<tool_response>` blocks and fake `exit=0` lines in plain assistant text are
+  stripped, and the model is no longer allowed to claim a command ran unless a
+  real tool call happened. Unnecessary `sudo` on harmless read-only commands
+  (`df`, `ls`, `cat`, ...) is removed so it does not stall on a password.
+- **Self-healing self-test.** `openai_tool_test` is replaced by a live
+  end-to-end check through the guard that proves a unique marker printed by a
+  real `run` command actually appears in the command output. If anything is
+  wrong (wrong `baseURL`, stale/missing plugin or guard port, plugin build
+  error, stopped local backend, guard listener not running, cached config,
+  model without tool support), the script diagnoses and repairs it on its own,
+  reloads OpenCode, and only reports success after verification. Run it any
+  time with `--self-test` or menu option `8`.
+- Everything needed for this lives inside the single self-contained script;
+  no extra helper files or downloads are required.
+
 ### 2026-12-28 (no more raw JSON tool-call garbage in OpenCode)
 
 - **Fixed the "AI printed out JSON garbage" problem on small local models.**
