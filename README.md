@@ -309,6 +309,10 @@ this machine's CPU/GPU.
 | `--uninstall` / `--delete` | Remove the script and undo the generated setup |
 | `--update` | Download and install the newest GitHub release |
 | `--check-update` | Check GitHub for a newer release and exit |
+| `--auto-update` | Install a continuous background updater (enabled by default) |
+| `--no-auto-update` | Disable and remove the background updater |
+| `--interval N` | Background updater poll interval in seconds (default 900) |
+| `--self-test` | Prove the local model really executes commands (and auto-fix) |
 | `--dry-run` | Print actions without changing anything |
 | `-y`, `--yes` | Assume yes for prompts |
 
@@ -461,8 +465,17 @@ Examples:
   `script.update` command) downloads the matching release asset, verifies its
   SHA-256 when one is published, backs up the old copy, and installs the new one.
   A copy managed by apt is left alone (use `sudo apt update && sudo apt upgrade`).
+- **Continuous auto-updater (on by default):** a systemd user timer (Linux),
+  launchd agent (macOS), Scheduled Task (Windows), or detached watcher polls
+  GitHub Releases every 15 minutes and automatically downloads, verifies and
+  installs new versions to the stable PATH location, then refreshes the local
+  plugin/config and re-runs `--self-test --yes --local-only`. A git checkout is
+  never overwritten. Logs go to
+  `~/.config/opencode-local-setup/updater.log`; turn it off with
+  `--no-auto-update` or `OPENCODE_LOCAL_SETUP_NO_UPDATE=1`, or choose option 9
+  in `--menu`.
 - `--menu` lets you pick set up / update / install / **install LM Studio** /
-  delete / repair interactively.
+  delete / repair / auto-updater interactively.
 - `--uninstall` removes the installed copy and the `script.update` helper,
   restores the oldest backed-up OpenCode config (the state before this tool ever
   touched it), removes the generated plugin and Cursor MCP entry, and tells you if
@@ -520,6 +533,25 @@ provide the same macOS/Windows runner labels as GitHub-hosted runners.
 See [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
 ## Updates
+
+### 2026-12-30 (autonomous guard v5, free web search, continuous auto-updater)
+
+- **Free keyless web search:** the local plugin now exposes a `web_search` tool
+  backed by Bing RSS (with DuckDuckGo HTML / `WEB_SEARCH_ENDPOINT` fallback).
+  It uses no paid API, no cloud model and no cloud tokens; OpenCode's built-in
+  `webfetch`/`websearch` stay off so no cloud requests are ever made. The guard
+  also rejects prose snippets from search results so the model cannot try to
+  execute a web page as a shell command.
+- **"All the local model says is the date" fixed:** OpenCode appends
+  `Today's date: ...` at the end of the system prompt, which 1.5B models latched
+  onto and echoed back instead of acting. The guard strips that line from the
+  system prompt and from echoed prose, while still letting the model run `date`.
+- **Proof against JSON garbage and fake execution:** `--self-test` now includes
+  adversarial checks that a JSON-only tool-call prompt becomes a real `run`
+  call with zero raw JSON in the answer, and that a "pretend you already ran
+  it" prompt produces no `<tool_response>` / `exit=0` log or false success claim.
+- **Continuous background updater:** polls GitHub Releases and auto-installs new
+  versions without user input. See the Updating section above.
 
 ### 2026-12-28 (stricter autonomous execution guard)
 
